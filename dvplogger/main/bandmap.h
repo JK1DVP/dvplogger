@@ -44,6 +44,7 @@ void process_bandmap_dupe_pending();
 void bandmap_dupe_pending_notify();
 void bandmap_dupe_rebuild_begin();
 void bandmap_dupe_rebuild_end();
+bool bandmap_dupe_rebuild_active();
 void init_bandmap_entry(struct bandmap_entry *p) ;
 void stamp_bandmap_entry(struct bandmap_entry *p);
 void init_bandmap() ;
@@ -61,4 +62,5 @@ char *rtrim(const char *string) ;
 char *trim(const char *string) ;
 void select_bandmap_entry(int dir,int bandid) ;
 void set_target_station_info(char *arg);
+void bandmap_dupe_yield_to_op();
 #endif

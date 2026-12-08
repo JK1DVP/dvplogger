@@ -36,6 +36,7 @@ void select_left_display() ;
 void select_right_display() ;
 void display_printStr(const char *s, byte ycol) ;
 void upd_display_info_flash(const char *s) ;
+void upd_display_info_flash_timed(const char *s, uint16_t duration_ms);
 void upd_display_rtty_decoder(const char *s) ;
 void upd_display_tm() ;
 void upd_display_stat() ;
@@ -48,6 +49,9 @@ void right_display_sendBuffer();
 void left_display_sendBuffer();
 //void reset_display() ;
 void init_display() ;
+// Diagnostic: pause/resume physical OLED I2C framebuffer transfers.
+void set_oled_i2c_pause(bool paused);
+bool get_oled_i2c_pause();
 void upd_disp_rig_info() ;
 void init_info_display() ;
 void upd_display_info_signal();

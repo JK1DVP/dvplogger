@@ -71,6 +71,7 @@
 #include "satellite.h"
 #include "dac-adc.h"
 #include "web_server.h"
+#include "ble_control.h"
 #include "mux_transport.h"
 #include "AudioPlayer.h"
 
@@ -265,6 +266,21 @@ void receive_pkt_handler_main_brd(struct mux_packet *packet)
   // message from ext board
   char buf[256];
   if (verbose &4) console->println("receive_pkt_handler_main_brd()");
+  if (packet->idx == 15 && memcmp(packet->buf,"mouse",5)==0) {
+    const uint8_t *p = (const uint8_t *)packet->buf;
+    uint32_t ms = (uint32_t)p[8] | ((uint32_t)p[9]<<8) | ((uint32_t)p[10]<<16) | ((uint32_t)p[11]<<24);
+    mouse_input_push(p[5], (uint16_t)(p[6] | (p[7]<<8)), ms, p[12], (int8_t)p[13], (int8_t)p[14]);
+    return;
+  }
+  // BLE probe diagnostics from SUBCPU. MUX payloads are not NUL-terminated.
+  if (packet->idx >= 9 && memcmp(packet->buf, "bleprobe:", 9) == 0) {
+    size_t n = min((size_t)packet->idx - 9, sizeof(buf) - 1);
+    memcpy(buf, packet->buf + 9, n);
+    buf[n] = '\0';
+    ble_handle_sub_report(buf);
+    console->printf("SUB BLE: %s\n", buf);
+    return;
+  }
   if (strncmp(packet->buf, "kbdiagack:", 10) == 0) {
     size_t n = min((size_t)packet->idx, sizeof(buf) - 1);
     memcpy(buf, packet->buf, n);
@@ -484,23 +500,27 @@ void receive_pkt_handler_main_brd(struct mux_packet *packet)
         call, query_cid, subctx, db, cid_entries, ndupe);
   } else if (strncmp(packet->buf,"dupebulka:",10)==0) {
     // Accepted-QSO notification from SUBCPU MAKEDUPE bulk processing.
-    // Format: dupebulka:<contest_id>|<bandmode>|<received exchange>
+    // Format: dupebulka:<contest_id>|<bandmode>|<callsign>|<received exchange>
     size_t n = min((size_t)(packet->idx - 10), sizeof(buf) - 1);
     memcpy(buf, packet->buf + 10, n);
     buf[n] = '\0';
     char *sep = strchr(buf, '|');
     char *sep2 = sep ? strchr(sep + 1, '|') : NULL;
-    if (sep != NULL && sep2 != NULL) {
-      *sep = '\0';
-      *sep2 = '\0';
-      int contest_id = atoi(buf);
-      int bandmode = atoi(sep + 1);
+    char *sep3 = sep2 ? strchr(sep2 + 1, '|') : NULL;
+    if (sep && sep2 && sep3) {
+      *sep++ = '\0';
+      *sep2++ = '\0';
+      *sep3++ = '\0';
+      const int contest_id = atoi(buf);
+      const int bandmode = atoi(sep);
       if (contest_id >= 0 && contest_id <= 255 &&
           bandmode >= 0 && bandmode <= 255) {
         note_makedupe_accepted_maincpu();
         contest_stats_record_rebuild((uint8_t)contest_id,
-                                     (unsigned char)bandmode, sep2 + 1);
+                                     (unsigned char)bandmode, sep3, sep2);
       }
+    } else {
+      console->println("MAKEDUPE accepted packet lacks contest/call: update SUB CPU");
     }
   } else if (packet->idx >= 17 &&
              memcmp(packet->buf, "dupebulkbeginack:", 17) == 0) {
@@ -654,6 +674,7 @@ void check_spiram()
 void setup()
 {
 
+  mouse_input_init();
   init_logwindow();
   check_spiram();
   radio_list[0].bt_buf = (char *)malloc(sizeof(char) * 256);
@@ -1036,6 +1057,7 @@ void loop() {
 
   time_measure_start_name(PROF_MUX_RECV, "mux_recv");
   service_mux_transport();
+  mouse_input_poll();
   time_measure_stop(PROF_MUX_RECV);
 
   time_measure_start_name(PROF_MEMSTAT, "memstat");
@@ -1058,6 +1080,8 @@ void loop() {
   time_measure_start_name(PROF_WEB_TERMINAL, "web_term");
   process_web_ui_queue();
   process_web_terminal_log_queue();
+  process_web_callhist_load();
+  ble_service();
   time_measure_stop(PROF_WEB_TERMINAL);
 
 

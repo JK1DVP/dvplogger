@@ -66,6 +66,7 @@
 #include <hidboot.h>
 #include "SD.h"
 #include "contest.h"
+#include "ja0_rules.h"
 #include "user_contest_md.h"
 #include "keyboard.h"
 #include "satellite.h"
@@ -79,7 +80,11 @@
 #include "cty_chk.h"
 #include "iambic_keyer.h"
 #include "mux_transport.h"
+#include "ble_control.h"
 #include "timekeep.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include <stdlib.h>
 
 static bool call_stack_select_at_cursor(struct radio *radio);
 
@@ -1217,6 +1222,17 @@ if (key == 0x1f) {
   else if (modkey_ctrl(modkey)) {
     // Ctrl+Enter changes the persistent SO2R receive partner without running
     // ESM. Ctrl+Shift+Enter selects the previous enabled radio.
+    if (!modkey_alt(modkey) && !modkey_shift(modkey) &&
+        key == 0x28 && radio->ptr_curr == 0 && so2r.altcq_paused()) {
+      const int first = so2r.focused_radio();
+      if (radio->callsign[2] == '\0' && radio->recv_exch[2] == '\0' &&
+          so2r.altcq_start(first)) {
+        upd_display_info_flash("DUELING CQ\nRESUMED");
+      } else {
+        upd_display_info_flash("ALTCQ RESUME NG\nClear both CALLs\nand stop TX");
+      }
+      return;
+    }
     if (!modkey_alt(modkey) && key == 0x28 && radio->ptr_curr == 0) {
       const int tx_radio = so2r.focused_radio();
       const int direction = modkey_shift(modkey) ? -1 : 1;
@@ -1654,9 +1670,15 @@ if (key == 0x1f) {
       }
       break;
 
-    case 0x29:  // ESC cancel messaging
+    case 0x29: { // ESC cancel messaging
       if (verbose & 1) plogw->ostream->print("(ESC)");
+      const bool was_altcq = (so2r.sequence_mode() == SO2R::SO2R_ALTCQ ||
+                              so2r.altcq_paused());
       so2r.cancel_msg_tx();
+      if (was_altcq) {
+        so2r.altcq_pause();
+        upd_display_info_flash("DUELING CQ PAUSED\nCtrl+Enter:Resume");
+      }
       switch(so2r.radio_mode) {
       case SO2R::RADIO_MODE_SO2R:
         // ESC bypasses sending_msg_finished(), so explicitly restore the
@@ -1693,6 +1715,7 @@ if (key == 0x1f) {
       }
       */
       break;
+    }
 
     case 0x2a:  // BS
       if (verbose & 1) plogw->ostream->print("(BS)");
@@ -1891,6 +1914,13 @@ if (key == 0x1f) {
 	  }
 	} else if (so2r.sequence_mode() == SO2R::SO2R_ALTCQ || so2r.sequence_mode() == SO2R::SO2R_2BSIQ) {
 	  so2r.suspend();
+          // An operator typing a callsign must stop Dueling CQ, including
+          // restarting after the active CW message finishes.
+          if (so2r.sequence_mode() == SO2R::SO2R_ALTCQ) {
+            so2r.altcq_pause();
+            if (radio->ptr_curr == 0)
+              upd_display_info_flash("DUELING CQ PAUSED\nCtrl+Enter:Resume");
+          }
 	  
 	}
 	// other alphabetical / numerical keys
@@ -2091,6 +2121,8 @@ void set_contest_from_name()
 int check_multi_contest()
 {
   //  console->print(plogw->contest_name+2);  
+  // ALL JA0 permits QSOs with non-zero-area stations that have no multi.
+  if (ja0_contest(plogw->contest_id)) return 0;
   if (strncasecmp(plogw->contest_name+2,"NOMULTI",7)==0) return 0;
   //if (strncasecmp(plogw->contest_name+2,"AAtest",6)==0) return 0;
   return 1;
@@ -2376,10 +2408,20 @@ void process_enter(int option) {
       if (!plogw->f_off_contest) break;
     }
 
+    if (ja0_contest(plogw->contest_id) &&
+        !ja0_band_ok(plogw->contest_id, radio->bandid) &&
+        !plogw->f_off_contest) {
+      upd_display_info_flash("JA0 WRONG BAND");
+      info_disp.timer = 2000;
+      break;
+    }
     // Always interpret the exchange using the currently selected contest,
     // including OFFCONTEST operation.  OFFCONTEST changes scoring/recording
     // policy, not the operator assistance used to interpret the exchange.
-    radio->multi = multi_check(radio->recv_exch+2,radio->bandid);
+    radio->multi = ja0_contest(plogw->contest_id)
+        ? (ja0_band_ok(plogw->contest_id, radio->bandid)
+          ? ja0_multi_index(plogw->my_callsign+2, radio->callsign+2) : -1)
+        : multi_check(radio->recv_exch+2,radio->bandid);
     //   plogw->ostream->println("contest multi checking0");
     if (check_multi_contest() && radio->multi == -1) {
       // In a normal contest an invalid multiplier prevents logging, as before.
@@ -2472,6 +2514,8 @@ void process_enter(int option) {
       if (!radio->dupe) {
 	// update statistics in score
 	score.worked[radio->modetype == LOG_MODETYPE_CW ? 0 : 1][radio->bandid - 1]++;
+        if (ja0_contest(plogw->contest_id) && ja0_in_area(radio->callsign+2))
+          score.ja0_bonus[radio->bandid - 1] += 2;
 	entry_dupechk(so2r.radio_qso_process());
       }
 
@@ -2481,10 +2525,41 @@ void process_enter(int option) {
 	if (!plogw->f_console_emu) plogw->ostream->println("dupechk entered");
       }
       
+      // JA9HFInt diagnosis: capture the SAME live radio state and multiplier
+      // bitmap used for this QSO.  Do not re-query DUPE or change scoring.
+      const bool ja9_multi_diag =
+          strcmp(plogw->contest_name + 2, "JA9HFInt") == 0;
+      const int ja9_diag_band = radio->bandid - 1;
+      const int ja9_diag_multi = radio->multi;
+      const bool ja9_diag_valid = ja9_diag_band >= 0 &&
+          ja9_diag_band < N_BAND && ja9_diag_multi >= 0 &&
+          ja9_diag_multi < multi_list.n_multi[ja9_diag_band] &&
+          multi_list.multi[ja9_diag_band] != NULL;
+      const int ja9_diag_nbefore = ja9_diag_band >= 0 &&
+          ja9_diag_band < N_BAND ? score.nmulti[ja9_diag_band] : -1;
+      const bool ja9_diag_bitbefore = ja9_diag_valid &&
+          multi_worked_get(&multi_list, ja9_diag_band, ja9_diag_multi);
+      const int ja9_diag_dupe = radio->dupe;
+
       // A duplicate must not create a new multiplier. This also keeps the
       // live statistics identical to a later MAKEDUPE reconstruction.
       if (!radio->dupe) entry_multiplier(so2r.radio_qso_process());
       contest_stats_capture_current();
+      if (ja9_multi_diag) {
+        const int after = ja9_diag_band >= 0 && ja9_diag_band < N_BAND
+            ? score.nmulti[ja9_diag_band] : -1;
+        const int bitafter = ja9_diag_valid &&
+            multi_worked_get(&multi_list, ja9_diag_band, ja9_diag_multi);
+        console->printf(
+            "JA9MULTI LIVE call=%s exch=%s band=%d mode=%d "
+            "contest=%d type=%d dupe=%d multi=%d valid=%d "
+            "bit=%d->%d nmulti=%d->%d qsoid=%lu\n",
+            radio->callsign + 2, radio->recv_exch + 2, radio->bandid,
+            radio->modetype, plogw->contest_id, plogw->multi_type,
+            ja9_diag_dupe, ja9_diag_multi, ja9_diag_valid ? 1 : 0,
+            ja9_diag_bitbefore ? 1 : 0, bitafter,
+            ja9_diag_nbefore, after, (unsigned long)plogw->qsoid);
+      }
       if (verbose&4) 	{
 	if (!plogw->f_console_emu) plogw->ostream->println("multi entered ");
       }
@@ -3288,6 +3363,98 @@ void process_enter(int option) {
       break;
     }
 
+    if (strcmp(radio->callsign + 2, "BLESCAN") == 0) {
+      ble_queue_rescan();
+      clear_buf(radio->callsign);
+      upd_display_info_flash("BLE SCAN requested\nOpen /ble web page");
+      break;
+    }
+    if (strcmp(radio->callsign + 2, "BLELIST") == 0) {
+      ble_print_list(console);
+      clear_buf(radio->callsign);
+      upd_display_info_flash("BLE list printed\nto serial console");
+      break;
+    }
+    if (strncmp(radio->callsign + 2, "BLESELECT", 9) == 0) {
+      const char *arg = radio->callsign + 11;
+      const bool ok = *arg >= '0' && *arg <= '9' && ble_select_index(atoi(arg));
+      clear_buf(radio->callsign);
+      upd_display_info_flash(ok ? "BLE candidate selected\nNOT paired" : "BLE index invalid\nRun BLELIST");
+      break;
+    }
+    if (strcmp(radio->callsign + 2,"BTFNLOCKON") == 0 ||
+        strcmp(radio->callsign + 2,"BTFNLOCKOFF") == 0 ||
+        strcmp(radio->callsign + 2,"BTFNLOCKSTATUS") == 0) {
+      const char *user_cmd = radio->callsign + 2;
+      const char *cmd = strcmp(user_cmd,"BTFNLOCKSTATUS") == 0 ? "btfnlock:?" :
+                        (strcmp(user_cmd,"BTFNLOCKON") == 0 ? "btfnlock:1" : "btfnlock:0");
+      if (f_mux_transport) {
+        mux_transport.send_pkt(MUX_PORT_MAIN_BRD_CTRL, MUX_PORT_EXT_BRD_CTRL,
+                               (unsigned char *)cmd, strlen(cmd));
+      }
+      clear_buf(radio->callsign);
+      upd_display_info_flash("BT iClever FnLock\ncommand sent to SUB");
+      break;
+    }
+    if (strcmp(radio->callsign + 2,"BTRAWON") == 0 ||
+        strcmp(radio->callsign + 2,"BTRAWOFF") == 0) {
+      const bool enabled = strcmp(radio->callsign + 2,"BTRAWON") == 0;
+      const char *cmd = enabled ? "btraw:1" : "btraw:0";
+      if (f_mux_transport) {
+        mux_transport.send_pkt(MUX_PORT_MAIN_BRD_CTRL, MUX_PORT_EXT_BRD_CTRL,
+                               (unsigned char *)cmd, strlen(cmd));
+      }
+      clear_buf(radio->callsign);
+      upd_display_info_flash(enabled ? "BT raw HID diagnostics ON" :
+                                      "BT raw HID diagnostics OFF");
+      break;
+    }
+    if (strcmp(radio->callsign + 2,"BTAUTOON") == 0 ||
+        strcmp(radio->callsign + 2,"BTAUTOOFF") == 0 ||
+        strcmp(radio->callsign + 2,"BTAUTOSTATUS") == 0) {
+      int value = strcmp(radio->callsign + 2,"BTAUTOSTATUS") == 0 ? -1 :
+                  (strcmp(radio->callsign + 2,"BTAUTOON") == 0 ? 1 : 0);
+      ble_queue_classic_auto(value);
+      clear_buf(radio->callsign);
+      upd_display_info_flash("Classic auto reconnect\ncommand queued");
+      break;
+    }
+    if (strcmp(radio->callsign + 2,"BTSCAN") == 0) {
+      ble_queue_classic_scan(); clear_buf(radio->callsign);
+      upd_display_info_flash("Classic scan queued\nSee /ble"); break;
+    }
+    if (strcmp(radio->callsign + 2,"BTLIST") == 0) {
+      ble_print_classic_list(console); clear_buf(radio->callsign);
+      upd_display_info_flash("Classic list printed\nto console"); break;
+    }
+    if (strncmp(radio->callsign + 2,"BTSELECT",8) == 0) {
+      bool ok=ble_select_classic(atoi(radio->callsign+10));
+      clear_buf(radio->callsign);
+      upd_display_info_flash(ok?"Classic device selected":"Classic index invalid"); break;
+    }
+    if (strcmp(radio->callsign + 2,"BTPAIR") == 0) {
+      bool ok=ble_queue_classic_selected(); clear_buf(radio->callsign);
+      upd_display_info_flash(ok?"Classic pairing queued":"Run BTSCAN/BTSELECT"); break;
+    }
+    if (strncmp(radio->callsign + 2,"BTCONNECT",9) == 0) {
+      const char *mac = radio->callsign + 11;
+      bool ok=ble_queue_classic_connect(mac);
+      clear_buf(radio->callsign);
+      upd_display_info_flash(ok?"Classic HID connect queued\nSee /ble":"Use BTCONNECT followed\nby 17-char MAC");
+      return;
+    }
+    if (strcmp(radio->callsign + 2,"BLECONNECT") == 0) {
+      bool ok=ble_queue_connect();
+      clear_buf(radio->callsign);
+      upd_display_info_flash(ok?"BLE connect queued\nCheck /ble":"BLE select device\nwith BLESELECTn");
+      break;
+    }
+    if (strcmp(radio->callsign + 2,"BLEDISCONNECT") == 0) {
+      ble_queue_disconnect();
+      clear_buf(radio->callsign);
+      upd_display_info_flash("BLE disconnect queued\nCheck /ble");
+      break;
+    }
     if (strcmp(radio->callsign + 2, "SUBCPURESET") == 0) {
       clear_buf(radio->callsign);
       snprintf(dp->lcdbuf, sizeof(dp->lcdbuf),
@@ -3539,14 +3706,22 @@ void process_enter(int option) {
       so2r.debug=1-so2r.debug;
       break;
     }
+    if (strcmp(radio->callsign+2,"ALTCQOFF")==0) {
+      clear_buf(radio->callsign);
+      const bool was_running = so2r.sequence_mode() == SO2R::SO2R_ALTCQ ||
+                               so2r.altcq_paused();
+      if (was_running) so2r.cancel_msg_tx();
+      so2r.altcq_off();
+      upd_display_info_flash("DUELING CQ OFF");
+      break;
+    }
     if (strcmp(radio->callsign+2,"ALTCQ")==0) {
-      // alt cq
-      so2r.sequence_mode(SO2R::SO2R_ALTCQ);
-      so2r.sequence_stat(SO2R::Default);      
-      if (verbose &4) {
-	console->println("SO2R_ALTCQ");
+      clear_buf(radio->callsign);
+      if (so2r.altcq_start(so2r.focused_radio())) {
+        upd_display_info_flash("DUELING CQ ON\nEsc:Pause");
+      } else {
+        upd_display_info_flash("ALTCQ START NG\nCheck SO2R pair\nand CALL/TX");
       }
-      clear_buf(radio->callsign);            
       break;
     }
     if (strcmp(radio->callsign+2,"2BSIQ")==0) {
@@ -4250,7 +4425,10 @@ void logw_handler(char key, char c)
                            secondary_exch, sizeof(secondary_exch), &sep);
       // While editing a dual exchange, the current contest's live multiplier
       // check is always performed on the left/primary side only.
-      radio->multi = multi_check(primary_exch, radio->bandid);
+      radio->multi = ja0_contest(plogw->contest_id)
+        ? (ja0_band_ok(plogw->contest_id, radio->bandid)
+          ? ja0_multi_index(plogw->my_callsign+2, radio->callsign+2) : -1)
+        : multi_check(primary_exch, radio->bandid);
       if (radio->multi >= 0) {
 	upd_display_info_multi_bands(radio);
       }
@@ -4613,4 +4791,173 @@ void print_help(int option) {
   // page that has already timed out and returned to the bandmap.
   info_disp.show_info = INFO_DISP_HELP;
   info_disp.timer = 10000;
+}
+
+// Mouse gestures are dispatched only from the MAIN loop, never USB/HID tasks.
+namespace {
+struct MouseInput { uint32_t ms; uint16_t seq; uint8_t source, buttons; int16_t dx, dy; };
+QueueHandle_t mouse_queue = nullptr;
+volatile bool mouse_enabled = false;
+volatile bool mouse_overflow = false;
+unsigned mouse_count = 0, mouse_lost = 0;
+int mouse_step = 40, mouse_fast = 80;
+struct Gesture {
+  bool seq_valid=false, armed=false, pending=false, moved=false, right=false;
+  uint16_t seq=0;
+  uint8_t buttons=0;
+  uint32_t last_motion=0, last_click=0, click_source_ms=0, right_start=0;
+  int x=0,y=0, axis=0; uint32_t last_entry=0; bool done=false, motion=false;
+  uint32_t hist_t[32]={}; int16_t hist_x[32]={},hist_y[32]={}; unsigned hist_pos=0,hist_n=0;
+};
+Gesture gs[3];
+void reset_mouse() { for (auto &g:gs) g=Gesture(); }
+void reset_motion(Gesture &g) { g.x=g.y=g.axis=0; g.done=false; g.motion=false; g.hist_pos=g.hist_n=0; }
+bool mouse_safe() {
+  if (plogw->sat || !so2r.radio_selected()->enabled) return false;
+  for (int i=0;i<N_RADIO;i++) if (radio_list[i].ptt || radio_list[i].ptt_stat) return false;
+  return true;
+}
+int mouse_band() { return so2r.radio_selected()->bandid_bandmap; }
+bool valid_mouse_band(int b) { return b>=1 && b<=16 && b<=N_BAND; }
+void mouse_radio() {
+  int other=so2r.focused_radio()==0?1:0;
+  if (!radio_list[other].enabled) return;
+  change_focused_radio_manual(other);
+  console->printf("MOUSE: RADIO %d\n",other+1);
+}
+void mouse_bank() {
+  struct radio *r=so2r.radio_selected();
+  if (!valid_mouse_band(r->bandid) || r->bandid==14 || r->f_freqchange_pending || r->f_modechange_pending) return;
+  if (r->modetype!=LOG_MODETYPE_CW && r->modetype!=LOG_MODETYPE_PH) return;
+  MODIFIERKEYS mod={}; mod.bmLeftAlt=1;
+  on_key_down(mod,0x1d,'z'); // existing Alt-Z CW/PH memory bank
+  console->println("MOUSE: CW/PHONE BANK");
+}
+void mouse_phone() {
+  struct radio *r=so2r.radio_selected();
+  if (r->modetype!=LOG_MODETYPE_PH || r->f_modechange_pending || r->f_freqchange_pending || !r->rig_spec) return;
+  int b=r->bandid;
+  if (!valid_mouse_band(b) || b==14) return;
+  const char *mode;
+  if (b<=3) mode="LSB";
+  else if (b>=6 && b<=13) mode=strcmp(r->opmode,"USB")==0?"FM":"USB";
+  else mode="USB";
+  if (!strcmp(r->opmode,mode)) return;
+  int filt=r->filtbank[b][r->cq[LOG_MODETYPE_PH]][LOG_MODETYPE_PH];
+  request_mode_change_radio(mode,filt?filt:default_filt(mode),r);
+  request_display_update_on_demand();
+  console->printf("MOUSE: PHONE %s\n",mode);
+}
+void mouse_band_swap() {
+  int a=radio_list[0].bandid,b=radio_list[1].bandid;
+  if (!radio_list[0].enabled || !radio_list[1].enabled || !valid_mouse_band(a) || !valid_mouse_band(b) || a==b) return;
+  struct radio *r=so2r.radio_selected();
+  r->bandid_bandmap=mouse_band()==a?b:a;
+  upd_display_bandmap();
+  console->printf("MOUSE: BANDMAP BAND %d\n",r->bandid_bandmap);
+}
+void mouse_qsy() {
+  int b=mouse_band(); if (!valid_mouse_band(b)) return;
+  // Refresh the cursor snapshot and refuse stale/empty selections.
+  upd_display_bandmap();
+  if (!bandmap_disp.on_cursor_station[0] || freq2bandid(bandmap_disp.on_cursor_freq)!=b) return;
+  int target=find_appropriate_radio(b);
+  if (target<0 || target>1 || radio_list[target].bandid!=b || radio_list[target].f_freqchange_pending || radio_list[target].f_modechange_pending) return;
+  pick_entry_bandmap(); upd_display(); upd_display_bandmap();
+  console->println("MOUSE: BANDMAP PICK");
+}
+void mouse_report(Gesture &g,const MouseInput &r,uint32_t now) {
+  if (g.seq_valid && uint16_t(g.seq+1)!=r.seq) { g=Gesture(); ++mouse_lost; }
+  g.seq=r.seq; g.seq_valid=true;
+  if (!g.armed) { if (r.buttons) return; g.armed=true; }
+  // Cancel pending single click before processing another gesture.
+  if (g.pending && r.ms-g.click_source_ms>300 && !(g.buttons&1)) { g.pending=false; mouse_radio(); }
+  uint8_t down=r.buttons & ~g.buttons, up=g.buttons & ~r.buttons;
+  if (down&1) { g.moved=false; }
+  if (down&2) { g.right=true; g.right_start=r.ms; g.moved=false; g.pending=false; }
+  if ((r.buttons&3)==3) { g.right=false; g.pending=false; g.moved=true; }
+  if (r.dx || r.dy) {
+    if (r.buttons || g.buttons) { g.moved=true; g.pending=false; }
+    else {
+      g.pending=false;
+      if (!g.motion || r.ms-g.last_motion>180) reset_motion(g);
+      g.motion=true; g.last_motion=r.ms;
+      g.x+=r.dx; g.y+=r.dy;
+      if (g.x > 4096) {
+        g.x = 4096;
+      }
+      if (g.x < -4096) {
+        g.x = -4096;
+      }
+      if (g.y > 4096) {
+        g.y = 4096;
+      }
+      if (g.y < -4096) {
+        g.y = -4096;
+      }
+      unsigned i=g.hist_pos; g.hist_t[i]=r.ms; g.hist_x[i]=r.dx; g.hist_y[i]=r.dy;
+      g.hist_pos=(i+1)%32; if (g.hist_n<32) ++g.hist_n;
+      int sx=0,sy=0;
+      for (unsigned j=0;j<g.hist_n;j++) if (r.ms-g.hist_t[j]<=80) { sx+=g.hist_x[j]; sy+=g.hist_y[j]; }
+      if (!g.axis) {
+        if (abs(g.y)>=12 && 2*abs(g.y)>=3*abs(g.x)) g.axis=2;
+        else if (abs(g.x)>=12 && 2*abs(g.x)>=3*abs(g.y)) g.axis=1;
+      }
+      int b=mouse_band();
+      if (!g.done && valid_mouse_band(b)) {
+        if (g.axis==2 && sy<=-mouse_fast && 2*abs(sy)>=3*abs(sx)) {
+          bandmap_disp.cursor[b-1]=0; bandmap_disp.top_column[b-1]=0;
+          upd_display_bandmap(); g.done=true;
+          console->println("MOUSE: BANDMAP TOP ENTRY");
+        } else if (g.axis==2 && abs(g.y)>=mouse_step && (!g.last_entry || now-g.last_entry>=80)) {
+          g.last_entry=now;
+          int dir=g.y>0?1:-1; g.y-=dir*mouse_step;
+          select_bandmap_entry(dir,b);
+        } else if (g.axis==1 && abs(g.x)>=80) { mouse_band_swap(); g.done=true; }
+      }
+    }
+  }
+  if ((up&1) && !g.moved && !(r.buttons&2)) {
+    if (g.pending && r.ms-g.click_source_ms<=300) { g.pending=false; mouse_qsy(); }
+    else { g.pending=true; g.last_click=now; g.click_source_ms=r.ms; }
+  }
+  if ((up&2) && g.right) { if (!g.moved) { if (r.ms-g.right_start>=500) mouse_bank(); else mouse_phone(); } g.right=false; }
+  if ((up&4) && !(r.buttons&3) && !(g.buttons&3)) { g.pending=false; mouse_bank(); }
+  g.buttons=r.buttons;
+}
+}
+void mouse_input_init() { mouse_queue=xQueueCreate(96,sizeof(MouseInput)); }
+void mouse_input_push(uint8_t source,uint16_t seq,uint32_t ms,uint8_t buttons,int dx,int dy) {
+  if (!mouse_queue || !mouse_enabled) return;
+  MouseInput r={ms,seq,source,buttons,(int16_t)dx,(int16_t)dy};
+  if (xQueueSend(mouse_queue,&r,0)!=pdTRUE) mouse_overflow=true;
+}
+void mouse_input_poll() {
+  if (!mouse_queue || !mouse_enabled) return;
+  if (mouse_overflow || !mouse_safe()) {
+    if (mouse_overflow) ++mouse_lost;
+    mouse_overflow=false; xQueueReset(mouse_queue); reset_mouse(); return;
+  }
+  MouseInput r;
+  for (int i=0;i<24 && xQueueReceive(mouse_queue,&r,0)==pdTRUE;i++) {
+    if (r.source==0) { gs[0]=Gesture(); gs[1]=Gesture(); continue; }
+    if (r.source==4) { gs[2]=Gesture(); continue; }
+    if (r.source<1 || r.source>3) continue;
+    ++mouse_count; mouse_report(gs[r.source-1],r,millis());
+  }
+  if (uxQueueMessagesWaiting(mouse_queue)==0) for (auto &g:gs) {
+    if (g.pending && !(g.buttons&1) && millis()-g.last_click>300) { g.pending=false; mouse_radio(); }
+  }
+}
+void mouse_input_command(const char *cmd,Stream *out) {
+  if (!strcmp(cmd,"mouse 1") || !strcmp(cmd,"mouse enable 1")) {
+    mouse_enabled=false; if (mouse_queue) xQueueReset(mouse_queue); reset_mouse(); mouse_enabled=mouse_queue!=nullptr;
+  } else if (!strcmp(cmd,"mouse 0") || !strcmp(cmd,"mouse enable 0")) {
+    mouse_enabled=false; if (mouse_queue) xQueueReset(mouse_queue); reset_mouse();
+  } else if (!strncmp(cmd,"mouse sensitivity ",18)) {
+    int n=atoi(cmd+18); if (n>=5 && n<=500) mouse_step=n;
+  } else if (!strncmp(cmd,"mouse fast ",11)) {
+    int n=atoi(cmd+11); if (n>=20 && n<=500) mouse_fast=n;
+  }
+  out->printf("MOUSE enabled=%d reports=%u lost=%u step=%d fast=%d/80ms\n",mouse_enabled,mouse_count,mouse_lost,mouse_step,mouse_fast);
 }

@@ -1901,9 +1901,15 @@ void entry_makedupe_bulk_subcpu(char *s) {
 
   // Tell MAIN which QSO was accepted.  MAIN owns the contest multiplier
   // definitions, so it performs multiplier accounting from this response.
-  char accepted[48];
-  snprintf(accepted, sizeof(accepted), "dupebulka:%u|%.*s",
-           (unsigned int)bandmode, LEN_EXCH, recv_exch);
+  // MAIN needs contest ID and callsign for independent JA0 scoring.
+  // Input s = call|exchange|bandmode|contest_id|mask.
+  int contest_id = 0;
+  const char *cid = strchr(sep2 + 1, '|');
+  if (cid) contest_id = atoi(cid + 1);
+  char accepted[96];
+  snprintf(accepted, sizeof(accepted), "dupebulka:%d|%u|%.*s|%.*s",
+           contest_id, (unsigned int)bandmode,
+           LEN_CALLSIGN, callsign, LEN_EXCH, recv_exch);
   mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL, MUX_PORT_MAIN_BRD_CTRL,
                          (unsigned char *)accepted, strlen(accepted));
 
@@ -1985,6 +1991,7 @@ void init_score() {
     score.worked[0][i] = 0;
     score.worked[1][i] = 0;
     score.nmulti[i] = 0;
+    score.ja0_bonus[i] = 0;
     plogw->seqnr_band[i]=0;
   }
 }

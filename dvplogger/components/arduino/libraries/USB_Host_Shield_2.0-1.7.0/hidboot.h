@@ -253,7 +253,7 @@ public:
         }
 
         virtual bool DEVSUBCLASSOK(uint8_t subklass) {
-                return (subklass == BOOT_PROTOCOL);
+                return (subklass == HID_BOOT_INTF_SUBCLASS);
         }
 };
 
@@ -466,15 +466,16 @@ uint8_t HIDBoot<BOOT_PROTOCOL>::Init(uint8_t parent, uint8_t port, bool lowspeed
         // Yes, mouse wants SetProtocol and SetIdle too!
         for(uint8_t i = 0; i < epMUL(BOOT_PROTOCOL); i++) {
                 USBTRACE2("\r\nInterface:", i);
-                rcode = SetProtocol(i, bRptProtoEnable ? HID_RPT_PROTOCOL : USB_HID_BOOT_PROTOCOL);
+                const uint8_t iface = BOOT_PROTOCOL == USB_HID_PROTOCOL_MOUSE ? bIfaceNum : i;
+                rcode = SetProtocol(iface, bRptProtoEnable ? HID_RPT_PROTOCOL : USB_HID_BOOT_PROTOCOL);
                 if(rcode) goto FailSetProtocol;
                 USBTRACE2("PROTOCOL SET HID_BOOT rcode:", rcode);
-                rcode = SetIdle(i, 0, 0);
+                rcode = SetIdle(iface, 0, 0);
                 USBTRACE2("SET_IDLE rcode:", rcode);
                 // if(rcode) goto FailSetIdle; This can fail.
                 // Get the RPIPE and just throw it away.
                 SinkParser<USBReadParser, uint16_t, uint16_t> sink;
-                rcode = GetReportDescr(i, &sink);
+                rcode = GetReportDescr(iface, &sink);
                 USBTRACE2("RPIPE rcode:", rcode);
         }
 

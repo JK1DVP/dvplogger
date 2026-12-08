@@ -56,6 +56,8 @@ extern uint8_t cluster_verbose_level[2];
 void print_cluster_verbose_status(Stream *out);
 bool set_cluster_verbose_level(int cluster_no, int level, Stream *out);
 
+extern int cluster_spot_filter_flags;
+void cluster_spot_filter_status(Stream *out, bool reset);
 extern int cluster1_auto_enable;
 extern int cluster2_auto_enable;
 void set_cluster_auto(uint8_t cluster_no, int enabled);

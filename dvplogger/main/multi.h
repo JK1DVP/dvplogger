@@ -42,6 +42,13 @@
 #define MULTI_TYPE_KENNAI_KJ 14 // JARL Ken type contest  multi_type & 0xff00 >> 8 will give ken number and allow KenJin stations 
 #define MULTI_TYPE_USER_MD 15 // CTESTWIN .MD user-defined multiplier
 #define MULTI_TYPE_CQWWRTTY 16 // CQ WW RTTY: CQ zone plus W/VE QTH (or DX)
+#define MULTI_TYPE_OSAKA_INT 17 // Osaka in-prefecture: optional Y/X, then KENNAI
+#define MULTI_TYPE_OSAKA_OUT 18 // Osaka out-of-prefecture: optional Y/X, then KENGAI
+// AREA types use an area ID in the high bits of multi_type.
+#define MULTI_TYPE_AREA_INT 19
+#define MULTI_TYPE_AREA_OUT 20
+#define AREA_JA9 1
+#define AREA_KYUSHU 2
 #define MULTI_ACAG_ALLJA_OFS 1345  //  allja multi beyond the index 
 
 

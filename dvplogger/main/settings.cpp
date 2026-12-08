@@ -261,6 +261,11 @@ REGISTER_SETTING_AUTO(settings_dict, plogw, show_qso_interval);
   settings_dict[n_settings_dict].value_type = DICT_VALUE_TYPE_CHARARRAY;
   n_settings_dict++;
 
+  settings_dict[n_settings_dict].name = "cluster_spot_filter_flags";
+  settings_dict[n_settings_dict].value = (void *)&cluster_spot_filter_flags;
+  settings_dict[n_settings_dict].value_type = DICT_VALUE_TYPE_INT;
+  n_settings_dict++;
+
   settings_dict[n_settings_dict].name = "cluster1_auto_enable";
   settings_dict[n_settings_dict].value = (void *)&cluster1_auto_enable;
   settings_dict[n_settings_dict].value_type = DICT_VALUE_TYPE_INT;
@@ -646,7 +651,8 @@ int load_settings(const char *fn) {
   plogw->ostream->println(fnbuf);
   // Recover an interrupted settings rename (no content validation).
   char bakbuf[40];
-  snprintf(bakbuf, sizeof(bakbuf), "%s.bak", fnbuf);
+  // FATFS_LFN_NONE: all on-disk names must be 8.3 compatible.
+  snprintf(bakbuf, sizeof(bakbuf), "/SETBAK.TXT");
   if (!SD.exists(fnbuf) && SD.exists(bakbuf)) SD.rename(bakbuf, fnbuf);
   // f = SPIFFS.open(fnbuf, FILE_READ);
   f = SD.open(fnbuf, FILE_READ);
@@ -766,6 +772,7 @@ int load_settings(const char *fn) {
   // process_pending_contest_pair() selects MAIN when both cached tables are
   // ready.  All other contest combinations retain the normal direct path.
   if (!user_md_contest_loading()) set_contest_id();
+  cluster_spot_filter_flags &= 7;
   cluster1_auto_enable = cluster1_auto_enable ? 1 : 0;
   cluster2_auto_enable = cluster2_auto_enable ? 1 : 0;
   zserver_auto_enable = zserver_auto_enable ? 1 : 0;
@@ -795,8 +802,10 @@ int save_settings(const char *fn) {
 
   // Write a temporary file first; do not truncate the live settings.
   char tmpbuf[40], bakbuf[40];
-  snprintf(tmpbuf, sizeof(tmpbuf), "%s.tmp", fnbuf);
-  snprintf(bakbuf, sizeof(bakbuf), "%s.bak", fnbuf);
+  // FATFS_LFN_NONE rejects /settings.txt.tmp and /settings.txt.bak.
+  // Use 8.3 filenames for the staging and backup files.
+  snprintf(tmpbuf, sizeof(tmpbuf), "/SETTMP.TXT");
+  snprintf(bakbuf, sizeof(bakbuf), "/SETBAK.TXT");
   if (SD.exists(tmpbuf)) SD.remove(tmpbuf);
   f = SD.open(tmpbuf, FILE_WRITE);
 

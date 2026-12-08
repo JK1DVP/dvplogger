@@ -1,6 +1,7 @@
 set(DVP_EXT_SRCS
     "main.cpp"
     "keyboard.cpp"
+    "ble_hid_probe.cpp"
     "mux_transport.cpp"
     "dupechk.cpp"
     "packed_string.cpp"
@@ -16,6 +17,7 @@ endif()
 idf_component_register(
     SRCS ${DVP_EXT_SRCS}
     INCLUDE_DIRS ""
+    REQUIRES arduino esp_hid bt spiffs
 )
 
 

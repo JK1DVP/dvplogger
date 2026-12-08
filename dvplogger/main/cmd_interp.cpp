@@ -81,7 +81,13 @@ static const terminal_help_entry terminal_help_entries[] = {
   {"emu", "enter terminal screen emulation; EXITEMU exits"},
   {"verbose[n]", "toggle verbose output, or set verbose bit mask n"},
   {"oledreport [0|1]", "disable/enable periodic OLED/I2C health report"},
+  {"oledpause [0|1]", "pause/resume OLED I2C transfers (0=normal, 1=pause)"},
+  {"mouse [0|1|status|sensitivity N|fast N]", "gesture controls (OFF at boot)"},
+  {"usbmouse [0|1|status]", "monitor standalone USB boot mouse on serial console"},
+  {"btraw [0|1]", "enable SUB Bluetooth non-keyboard raw reports"},
+  {"keydebug [0|1]", "show/hide received external USB/BT keyboard HID events"},
   {"catrx [0|1|2]", "0=off, 1=all CAT/CI-V RX, 2=Yaesu AI observation"},
+  {"atudiag [status|tune|on]", "FTX-1 selected radio: query AC / start tune / tuner ON"},
   {"ai [0|1|?]", "FTX-1/Yaesu Auto Information OFF/ON/query on selected radio"},
   {"scope [center|cursor|fix]", "set FTX-1 normal waterfall scope display mode"},
   {"clusterverbose [1|2] [0-3]", "show/set Cluster 1 or 2 traffic display level"},
@@ -141,6 +147,7 @@ static const terminal_help_entry terminal_help_entries[] = {
   {"callhist_set [file]", "receive Call History entries until 'end'"},
   {"callhist_search", "interactive Call History search; 'end' exits"},
   {"mem", "show Main CPU memory information"},
+  {"spotfilter [reset]", "show/reset cluster spot filtering counters"},
   {"memstat [watch|stop]", "show memory once or start/stop 1-second terminal watch"},
   {"kbdiag [on|off|status]", "enable/disable SUB keyboard diagnostics (default off)"},
   {"submem", "alias of memstat"},
@@ -346,9 +353,25 @@ void cmd_interp(char *cmd, Stream *output) {
       out->print("cmd:");
       out->println(cmd);
 
+      if (!strcmp(cmd,"mouse") || !strncmp(cmd,"mouse ",6)) {
+        mouse_input_command(cmd, out); break;
+      }
+      if (!strcmp(cmd,"usbmouse") || !strcmp(cmd,"usbmouse status")) {
+        USBMouseRawStatus(out); break;
+      }
+      if (!strcmp(cmd,"usbmouse 0") || !strcmp(cmd,"usbmouse 1")) {
+        USBMouseRawSet(cmd[9]=='1', out); break;
+      }
+      if (!strcmp(cmd,"btraw 0") || !strcmp(cmd,"btraw 1")) {
+        if (!f_mux_transport) { out->println("BT raw: MUX unavailable"); break; }
+        const char *msg = cmd[6]=='1' ? "btraw:1" : "btraw:0";
+        mux_transport.send_pkt(MUX_PORT_MAIN_BRD_CTRL, MUX_PORT_EXT_BRD_CTRL,
+                               (unsigned char *)msg, strlen(msg));
+        out->println("BT raw command sent to SUB"); break;
+      }
       if (strcmp(cmd, "version") == 0) {
-        out->printf("DVPlogger HW%d built %s %s\n",
-                    JK1DVPLOG_HWVER, __DATE__, __TIME__);
+        out->printf("DVPlogger HW%d built %s %s (v%s)\n",
+                    JK1DVPLOG_HWVER, __DATE__, __TIME__, DVP_RELEASE_VERSION);
         break;
       }
 
@@ -1003,6 +1026,15 @@ void cmd_interp(char *cmd, Stream *output) {
         break;
       }
 
+      if (strcmp(cmd, "spotfilter") == 0 || strcmp(cmd, "spotfilter status") == 0) {
+        cluster_spot_filter_status(out, false);
+        break;
+      }
+      if (strcmp(cmd, "spotfilter reset") == 0) {
+        cluster_spot_filter_status(out, true);
+        break;
+      }
+
       if (strcmp(cmd,"memstat watch")==0) {
         start_memstat_watch(out);
         break;
@@ -1033,6 +1065,33 @@ void cmd_interp(char *cmd, Stream *output) {
 	// restore mux serial port
 	init_mux_serial();
       	break;
+      }
+      // FTX-1 ATU CAT diagnostic.  "status" is receive-only / no TX.
+      // The explicit "tune" action can initiate RF transmission by the ATU.
+      if (strcmp(cmd, "atudiag") == 0 ||
+          strcmp(cmd, "atudiag status") == 0 ||
+          strcmp(cmd, "atudiag tune") == 0 ||
+          strcmp(cmd, "atudiag on") == 0) {
+        struct radio *ar = so2r.radio_selected();
+        if (!ar || !ar->rig_spec ||
+            ar->rig_spec->rig_type != RIG_TYPE_YAESU_FTX1) {
+          out->println("ATUDIAG: select the FTX-1 radio first");
+          break;
+        }
+        // Include the radio and CAT transport so simultaneous SO2R replies
+        // are not confused with FTDX10 responses.
+        const char *ac_cmd = "AC;";
+        if (strcmp(cmd, "atudiag tune") == 0) ac_cmd = "AC103;";
+        if (strcmp(cmd, "atudiag on") == 0) ac_cmd = "AC001;";
+        out->printf("ATUDIAG TX request rig=%d port=%d cmd=%s ms=%lu\n",
+                    ar->rig_idx, ar->rig_spec->civport_num,
+                    ac_cmd, (unsigned long)millis());
+        if (cat_rx_monitor == 0) {
+          cat_rx_monitor = 1;
+          out->println("ATUDIAG: enabled catrx=1; use catrx 0 to disable");
+        }
+        send_cat_cmd(ar, ac_cmd);
+        break;
       }
       if (strcmp(cmd, "ai") == 0 || strcmp(cmd, "ai ?") == 0 ||
           strcmp(cmd, "ai?") == 0 || strcmp(cmd, "ai 0") == 0 ||
@@ -1091,6 +1150,30 @@ void cmd_interp(char *cmd, Stream *output) {
           cat_rx_monitor = mode;
         }
         out->printf("catrx=%d\n", cat_rx_monitor);
+        break;
+      }
+      if (strncmp(cmd, "keydebug", 8) == 0 &&
+          (cmd[8] == '\0' || cmd[8] == ' ' || cmd[8] == '\t')) {
+        int on = -1;
+        if (sscanf(cmd + 8, "%d", &on) == 1) {
+          if (on) verbose |= VERBOSE_BTKEY;
+          else verbose &= ~VERBOSE_BTKEY;
+        }
+        out->printf("keydebug=%d\n", (verbose & VERBOSE_BTKEY) ? 1 : 0);
+        break;
+      }
+      if (strncmp(cmd, "oledpause", 9) == 0 &&
+          (cmd[9] == '\0' || cmd[9] == ' ' || cmd[9] == '\t')) {
+        int paused = -1;
+        if (sscanf(cmd + 9, "%d", &paused) == 1) {
+          if (paused != 0 && paused != 1) {
+            out->println("usage: oledpause [0|1]");
+            break;
+          }
+          set_oled_i2c_pause(paused != 0);
+        }
+        out->printf("oledpause=%d (1=OLED I2C transfers stopped; other I2C active)\n",
+                    get_oled_i2c_pause() ? 1 : 0);
         break;
       }
       if (strncmp(cmd, "oledreport", 10) == 0) {

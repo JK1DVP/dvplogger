@@ -2240,6 +2240,17 @@ void receive_pkt_handler_keyboard1_main(struct mux_packet *packet)
   }
 
   if (packet->idx >= 2) {
+    if (verbose & VERBOSE_BTKEY) {
+    console->printf(
+        "BTKEY HID=0x%02X (%u) %s seq=%u\n",
+        (unsigned)(uint8_t)packet->buf[0],
+        (unsigned)(uint8_t)packet->buf[0],
+        packet->buf[1] ? "DOWN" : "UP",
+        packet->idx >= 3
+            ? (unsigned)(uint8_t)packet->buf[2] : 0U
+    );
+    }
+
     Prs1.Parse_extKbd((uint8_t)packet->buf[0], packet->buf[1] != 0);
   }
 }
@@ -2270,6 +2281,7 @@ void KbdRptParser::resync_extKbd(const char *reason)
   buf_ext[0] = 0;
   f_capslock = 0;
   ext_caps_shift_2_down = false;
+  repeat_key_ = 0;
 
   console->printf("KBD EXT resync t=%lu reason=%s old_mod=0x%02X\n",
                 (unsigned long)millis(),
@@ -2679,6 +2691,7 @@ void KbdRptParser::process_keyrpt_queue(const char *profile_name) {
         break;
       }
     }
+    process_key_repeat();
     return;
   }
 
@@ -2800,6 +2813,8 @@ void KbdRptParser::process_keyrpt_queue(const char *profile_name) {
         (unsigned int)st.max_depth, xPortGetCoreID());
   }
 
+  process_key_repeat();
+
   const uint32_t now_ms = millis();
   if (st.window_start_ms == 0) st.window_start_ms = now_ms;
   // Detailed summary is intentionally less frequent: it is itself synchronous
@@ -2892,7 +2907,66 @@ uint8_t KbdRptParser::HandleLockingKeys(USBHID* hid, uint8_t key) {
 };
 
 
+// Repeat printable input and editing/navigation keys only.  Never repeat a
+// modifier chord, PTT key, Enter, Escape, Tab, or a radio-control shortcut.
+// In particular CapsLock has already been normalized to Ctrl at the parser.
+bool KbdRptParser::repeat_eligible(uint8_t mod, uint8_t key) {
+  // Left Shift is allowed for shifted text; Right Shift controls PTT.
+  if ((mod & (uint8_t)~0x02U) != 0) return false;
+  if ((key >= 0x04 && key <= 0x27) ||  // letters and digits
+      key == 0x2a || key == 0x4c ||   // Backspace / Delete
+      (key >= 0x4f && key <= 0x52) || // cursor arrows
+      (key >= 0x2d && key <= 0x30) || // - = [ ]
+      key == 0x33 || key == 0x34 ||   // ; '
+      (key >= 0x36 && key <= 0x38)) { // , . /
+    return true;
+  }
+  return false;
+}
+
+void KbdRptParser::repeat_key_down(uint8_t mod, uint8_t key) {
+  if (!repeat_eligible(mod, key)) {
+    // Do not cancel an earlier held key when a non-repeatable ordinary
+    // key is pressed; modifier transitions handle chord cancellation.
+    return;
+  }
+  if (repeat_key_ == key) return; // duplicate key-down, not another stroke
+  repeat_key_ = key;
+  repeat_mod_ = mod;
+  repeat_next_ms_ = millis() + 500U;
+}
+
+void KbdRptParser::repeat_key_up(uint8_t key) {
+  if (repeat_key_ == key) repeat_key_ = 0;
+}
+
+void KbdRptParser::repeat_modifier_change(uint8_t after) {
+  if (!repeat_key_) return;
+  if (!repeat_eligible(after, repeat_key_)) {
+    repeat_key_ = 0;
+  } else {
+    // Keep the first repeat delay; use current Shift state for text.
+    repeat_mod_ = after;
+  }
+}
+
+void KbdRptParser::process_key_repeat() {
+  if (!repeat_key_) return;
+  const uint32_t now = millis();
+  if ((int32_t)(now - repeat_next_ms_) < 0) return;
+  // At most one synthetic keydown per service iteration; never flood the
+  // event queue or accumulate a backlog if the UI becomes temporarily busy.
+  const uint8_t key = repeat_key_;
+  const uint8_t mod = repeat_mod_;
+  repeat_next_ms_ = now + 50U;
+  MODIFIERKEYS modifier;
+  *((uint8_t *)&modifier) = mod;
+  const uint8_t c = OemToAscii(mod, key);
+  on_key_down(modifier, key, c);
+}
+
 void KbdRptParser::OnControlKeysChanged(uint8_t before, uint8_t after) {
+  repeat_modifier_change(after);
 
   MODIFIERKEYS beforeMod;
   *((uint8_t *)&beforeMod) = before;
@@ -2906,7 +2980,13 @@ void KbdRptParser::OnControlKeysChanged(uint8_t before, uint8_t after) {
     console->println("OnControlKeysChanged()");
   }
   radio = &radio_list[so2r.focused_radio()];
-  if (plogw->f_straightkey) {
+  // TOGGLEPTT takes precedence over STRAIGHT for PHONE/RTTY.
+  // Otherwise a stored STRAIGHT=1 silently disables PTT toggling.
+  // Keep STRAIGHT behavior unchanged for CW.
+  const bool toggle_ptt_for_mode = plogw->f_toggle_ptt_mode &&
+      (radio->modetype == LOG_MODETYPE_PH ||
+       radio->modetype == LOG_MODETYPE_DG);
+  if (plogw->f_straightkey && !toggle_ptt_for_mode) {
     if (beforeMod.bmRightShift == 0 && afterMod.bmRightShift == 1) {
       if (so2r.tx() != so2r.focused_radio()) {
 	keying(0);
@@ -2942,11 +3022,13 @@ void KbdRptParser::OnControlKeysChanged(uint8_t before, uint8_t after) {
       }
     }
   } else {
-    if (plogw->f_toggle_ptt_mode) {
+    if (toggle_ptt_for_mode) {
       // toggle ptt of the currently focused radio
       if (beforeMod.bmRightShift == 0 && afterMod.bmRightShift == 1) {
 	// pressed rightshift
-	console->println("rightshift pressed");	
+	console->printf("RightShift pressed: mode=%d STRAIGHT=%d TOGGLEPTT=%d\n",
+                        radio->modetype, plogw->f_straightkey,
+                        plogw->f_toggle_ptt_mode);
 	if (so2r.tx() != so2r.focused_radio()) {
 	  keying(0);
 	  so2r.set_tx(so2r.focused_radio());
@@ -2955,10 +3037,12 @@ void KbdRptParser::OnControlKeysChanged(uint8_t before, uint8_t after) {
         case LOG_MODETYPE_CW:
 	  // do nothing
           break;
-	case LOG_MODETYPE_PH:  
+	case LOG_MODETYPE_PH:
+        case LOG_MODETYPE_DG:
           radio->ptt = 1- radio->ptt; // toggle
 	  set_ptt_rig(radio, radio->ptt);
-	  console->println("-> set_ptt_rig()");	
+	  console->printf("RightShift PTT -> %d (radio=%d)\n",
+                          radio->ptt, so2r.focused_radio());
           break;
 	}
       }
@@ -2967,6 +3051,7 @@ void KbdRptParser::OnControlKeysChanged(uint8_t before, uint8_t after) {
 }
 
 void KbdRptParser::OnKeyUp(uint8_t mod, uint8_t key) {
+  repeat_key_up(key);
   // check capslock for another modifier
   if (key == 0x39) {
     f_capslock = 0;
@@ -2978,6 +3063,7 @@ void KbdRptParser::OnKeyPressed(uint8_t key) {
 };
 
 void KbdRptParser::OnKeyDown(uint8_t mod, uint8_t key) {
+  repeat_key_down(mod, key);
 
   MODIFIERKEYS modkey;
   *((uint8_t *)&modkey) = mod;
@@ -3008,6 +3094,70 @@ void KbdRptParser::PrintKey(uint8_t m, uint8_t key) {
 
 HIDBoot<USB_HID_PROTOCOL_KEYBOARD> HidKeyboard(&Usb);
 KbdRptParser Prs,Prs1;
+
+// Standalone boot mouse; leave the existing keyboard driver untouched.
+HIDBoot<USB_HID_PROTOCOL_MOUSE> HidMouse(&Usb);
+static bool mouse_raw_enabled = false;
+static uint32_t mouse_raw_dropped = 0;
+struct UsbMouseRaw { uint32_t ms; uint8_t len; uint8_t data[64]; };
+static UsbMouseRaw mouse_raw_queue[32];
+static uint8_t mouse_raw_head = 0, mouse_raw_tail = 0;
+class MouseRawParser : public HIDReportParser {
+public:
+  void Parse(USBHID *, bool, uint8_t len, uint8_t *buf) override {
+    static uint16_t seq = 0;
+    if (buf && (len == 3 || len == 4))
+      mouse_input_push(3, ++seq, millis(), buf[0], (int8_t)buf[1], (int8_t)buf[2]);
+    if (!mouse_raw_enabled || !buf || !len) return;
+    uint8_t next = (mouse_raw_head + 1) % 32;
+    if (next == mouse_raw_tail) { ++mouse_raw_dropped; return; }
+    UsbMouseRaw &r = mouse_raw_queue[mouse_raw_head];
+    r.ms = millis(); r.len = len > sizeof(r.data) ? sizeof(r.data) : len;
+    memcpy(r.data, buf, r.len);
+    mouse_raw_head = next;
+  }
+};
+static MouseRawParser mouse_raw_parser;
+void USBMouseRawSet(bool enable, Print *out) {
+  mouse_raw_enabled = enable;
+  mouse_raw_head = mouse_raw_tail = 0;
+  mouse_raw_dropped = 0;
+  USBMouseRawStatus(out);
+}
+void USBMouseRawStatus(Print *out) {
+  if (out) out->printf("USBMOUSE raw=%u ready=%u addr=%u dropped=%lu\n",
+    (unsigned)mouse_raw_enabled, (unsigned)HidMouse.isReady(),
+    (unsigned)HidMouse.GetAddress(), (unsigned long)mouse_raw_dropped);
+}
+static void usb_mouse_raw_process() {
+  static bool was_ready = false;
+  static uint32_t last_ms = 0;
+  bool ready = HidMouse.isReady();
+  if (ready != was_ready) {
+    was_ready = ready;
+    if (mouse_raw_enabled) USBMouseRawStatus(console);
+    if (!ready) {
+      mouse_raw_head = mouse_raw_tail = 0;
+      mouse_input_push(4, 0, millis(), 0, 0, 0); // USB disconnect
+    }
+  }
+  if (!mouse_raw_enabled || mouse_raw_head == mouse_raw_tail ||
+      millis() - last_ms < 20) return;
+  last_ms = millis();
+  const UsbMouseRaw &r = mouse_raw_queue[mouse_raw_tail];
+  char line[256];
+  int n = snprintf(line, sizeof(line), "USBMOUSE t=%lu len=%u data=",
+                   (unsigned long)r.ms, (unsigned)r.len);
+  for (unsigned j=0; j<r.len; ++j)
+    n += snprintf(line+n, sizeof(line)-n, "%02X ", r.data[j]);
+  if (r.len == 3)
+    snprintf(line+n, sizeof(line)-n, " L=%u R=%u M=%u dx=%d dy=%d",
+      !!(r.data[0]&1), !!(r.data[0]&2), !!(r.data[0]&4),
+      (int)(int8_t)r.data[1], (int)(int8_t)r.data[2]);
+  console->println(line);
+  mouse_raw_tail = (mouse_raw_tail + 1) % 32;
+}
+
 
 bool usb_audio_capture_active() { return PcmAudio.capturing(); }
 bool usb_audio_capture_start(Print *out) { return PcmAudio.start(out); }
@@ -3054,6 +3204,7 @@ void init_usb()
     //    }
 
     HidKeyboard.SetReportParser(0, &Prs);
+    HidMouse.SetReportParser(0, &mouse_raw_parser);
 
     bthid.SetReportParser(KEYBOARD_PARSER_ID, &Prs);
     bthid.setProtocolMode(USB_HID_BOOT_PROTOCOL);
@@ -3098,6 +3249,7 @@ void loop_usb()
     static uint32_t last_report = 0;
 
     Usb.Task();
+    usb_mouse_raw_process();
     cp2105_fsk_physical_test_process();
     usb_rtty_process();
     usb_keying_process();

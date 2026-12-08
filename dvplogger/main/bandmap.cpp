@@ -33,6 +33,7 @@
 #include "cat.h"
 #include "ui.h"
 #include "bandmap.h"
+#include "web_server.h"
 #include "tcp_server.h"
 #include "dupechk.h"
 #include "multi_process.h"
@@ -583,6 +584,24 @@ static bool bandmap_dupe_rebuild_hold = false;
 // background DUPE work.  This flag is raised only when DUPE_PENDING entries
 // are actually created (cluster input or a full MAKEDUPE recheck).
 static bool bandmap_dupe_work_pending = false;
+static unsigned int count_bandmap_dupe_pending();
+static unsigned int bandmap_dupe_recheck_resolved = 0;
+static bool bandmap_dupe_recheck_tracking = false;
+
+bool bandmap_dupe_rebuild_active() {
+  return bandmap_dupe_rebuild_hold;
+}
+
+static void bandmap_dupe_resolved() {
+  bandmap_disp.f_update = 1;
+  if (!bandmap_dupe_recheck_tracking) return;
+  ++bandmap_dupe_recheck_resolved;
+  if ((bandmap_dupe_recheck_resolved % 32U) == 0U)
+    console->printf("[BANDMAP-DUPE] RECHECK-PROGRESS resolved=%u pending=%u backend=%s\n",
+                    bandmap_dupe_recheck_resolved, count_bandmap_dupe_pending(),
+                    dupechk && dupechk->dupechk_at == 1 ? "SUB" : "MAIN");
+}
+
 
 void bandmap_dupe_pending_notify() {
   bandmap_dupe_work_pending = true;
@@ -608,6 +627,8 @@ void bandmap_dupe_rebuild_begin() {
   dupechk_background_exact_cancel();
   bandmap_dupe_pending_query = BandmapDupePendingQuery{};
   bandmap_dupe_rebuild_hold = true;
+  bandmap_dupe_recheck_tracking = true;
+  bandmap_dupe_recheck_resolved = 0;
   bandmap_dupe_pending_notify();
 
   unsigned int queued = 0;
@@ -653,8 +674,18 @@ static struct bandmap_entry *find_bandmap_dupe_pending_snapshot() {
   return NULL;
 }
 
+// Yield the shared exact-query slot to an interactive /op check.
+// Keep the pending spot flagged; it will be rechecked after /op finishes.
+void bandmap_dupe_yield_to_op() {
+  if (!bandmap_dupe_pending_query.active) return;
+  dupechk_background_exact_cancel();
+  bandmap_dupe_pending_query.active = false;
+  bandmap_dupe_work_pending = true;
+}
+
 void process_bandmap_dupe_pending() {
-  if (dupechk == NULL || dupechk->dupechk_at != 1) return;
+  if (web_op_precheck_busy()) return;
+  if (dupechk == NULL) return;
   if (bandmap_dupe_rebuild_hold) return;
   if (!bandmap_dupe_work_pending && !bandmap_dupe_pending_query.active) return;
 
@@ -678,7 +709,7 @@ void process_bandmap_dupe_pending() {
         entry->flag &= ~BANDMAP_ENTRY_FLAG_DUPE_PENDING;
         if (worked) entry->flag |= BANDMAP_ENTRY_FLAG_WORKED;
         else entry->flag &= ~BANDMAP_ENTRY_FLAG_WORKED;
-        bandmap_disp.f_update = 1;
+        bandmap_dupe_resolved();
         if (verbose & 16384)
           console->printf("[BANDMAP-DUPE] RESOLVE call=%s result=%s flags=0x%02X\n",
                           entry->station, worked ? "DUPE" : "VISIBLE",
@@ -705,6 +736,21 @@ void process_bandmap_dupe_pending() {
           !entry->station[0] || entry->mode >= NMODEID)
         continue;
       const byte query_bandmode = bandmode_param(b, modetype[entry->mode]);
+      // MAIN DB: the exact local check is synchronous and does not use the
+      // SUBCPU-only background query API.  Resolve one spot per loop pass.
+      if (dupechk->dupechk_at != 1) {
+        const bool worked = dupe_check_nocallhist(
+            entry->station, query_bandmode, plogw->mask);
+        entry->flag &= ~BANDMAP_ENTRY_FLAG_DUPE_PENDING;
+        if (worked) entry->flag |= BANDMAP_ENTRY_FLAG_WORKED;
+        else entry->flag &= ~BANDMAP_ENTRY_FLAG_WORKED;
+        bandmap_dupe_resolved();
+        if (verbose & 16384)
+          console->printf("[BANDMAP-DUPE] MAIN-RESOLVE call=%s band=%d result=%s flags=0x%02X\n",
+                          entry->station, b, worked ? "DUPE" : "VISIBLE",
+                          (unsigned)entry->flag);
+        return;
+      }
       if (!dupechk_background_exact_start(entry->station, query_bandmode,
                                            plogw->mask)) {
         if (verbose & 16384)
@@ -734,6 +780,12 @@ void process_bandmap_dupe_pending() {
   // A complete scan found no remaining DUPE_PENDING entry.  Stay idle until
   // cluster input or a MAKEDUPE rebuild explicitly creates new work.
   bandmap_dupe_work_pending = false;
+  if (bandmap_dupe_recheck_tracking) {
+    console->printf("[BANDMAP-DUPE] RECHECK-DONE resolved=%u pending=%u backend=%s\n",
+                    bandmap_dupe_recheck_resolved, count_bandmap_dupe_pending(),
+                    dupechk && dupechk->dupechk_at == 1 ? "SUB" : "MAIN");
+    bandmap_dupe_recheck_tracking = false;
+  }
 }
 
 void pick_entry_bandmap() {

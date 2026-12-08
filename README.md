@@ -5,6 +5,15 @@ field companion for ham radio operator
 Release にマニュアル、ログ変換プログラム、内蔵Bluetooth モデム用プログラム(Arduino)を置いています。
 また、source からのビルド方法を下記に記します。
 
+## v0.1.5 — Bluetooth HID対応・SO2R・コンテスト運用機能改良
+
+- [変更点・新機能の使い方（日本語）](dvplogger/doc/ChangeLog_261208.md)
+- [Changelog (English)](dvplogger/doc/ChangeLog_261208_en.md)
+- [Release / binaries](https://github.com/JK1DVP/dvplogger/releases/tag/v0.1.5)
+
+Mini (HW1) / Wide (HW3) の機種に合ったバイナリを使用し、MAIN・SUBCPUを同じリリースに更新してください。Bluetooth HIDとマウス操作は実験的機能です。
+
+
 # License
 下記の通りGPLv2 or laterです。
 /* Copyright (c) 2021-2026 Eiichiro Araki

@@ -27,6 +27,7 @@
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include "web_server.h"
+#include "ble_control.h"
 #include "decl.h"
 #include "cluster.h"
 #include "zserver.h"
@@ -186,7 +187,9 @@ enum WebUiCommandType : uint8_t {
   WEB_UI_WPM_SET,
   WEB_UI_RADIO_MODE,
   WEB_UI_TONE_CW,
-  WEB_UI_CQSP_TOGGLE
+  WEB_UI_CQSP_TOGGLE,
+  WEB_UI_FREQ_STEP,
+  WEB_UI_PRECHECK
 };
 struct WebUiCommand {
   uint8_t type;
@@ -199,6 +202,19 @@ struct WebUiCommand {
   char input1[LEN_DUAL_EXCH_WINDOW + 1];
 };
 static QueueHandle_t s_web_ui_queue = nullptr;
+struct OpPrecheck {
+  char call[LEN_CALLSIGN + 1];
+  char exch[LEN_EXCH + 1];
+  int8_t radio;
+  uint32_t generation;
+  uint8_t state; // 0 idle, 1 queued, 2 waiting, 3 ready, 4 unavailable
+  bool dupe;
+  int8_t multi;
+  uint32_t queued_at;
+};
+static OpPrecheck s_op_check{};
+static portMUX_TYPE s_op_check_mux = portMUX_INITIALIZER_UNLOCKED;
+
 
 static bool enqueue_web_ui(const WebUiCommand &cmd) {
   if (!s_web_ui_queue) s_web_ui_queue = xQueueCreate(8, sizeof(WebUiCommand));
@@ -206,10 +222,44 @@ static bool enqueue_web_ui(const WebUiCommand &cmd) {
 }
 }
 
+// Called only from the main loop by the Bandmap DUPE service.
+bool web_op_precheck_busy() {
+  return s_op_check.state == 1 || s_op_check.state == 2;
+}
+
 namespace { static void web_trace_poll(); }
 
 void process_web_ui_queue() {
   web_trace_poll();
+  if (s_op_check.state == 2) {
+    bool confirmed = false, is_dupe = false;
+    if (dupechk_background_exact_poll(&confirmed, &is_dupe)) {
+      OpPrecheck snapshot;
+      portENTER_CRITICAL(&s_op_check_mux);
+      snapshot = s_op_check;
+      portEXIT_CRITICAL(&s_op_check_mux);
+      int8_t multi = -1;
+      if (confirmed && snapshot.exch[0] &&
+          snapshot.radio >= 0 && snapshot.radio < N_RADIO) {
+        struct radio *r = &radio_list[snapshot.radio];
+        if (r->bandid > 0 && r->bandid <= N_BAND) {
+          char exchange[LEN_EXCH + 1];
+          strlcpy(exchange, snapshot.exch, sizeof(exchange));
+          int idx = multi_check(exchange, r->bandid);
+          if (idx >= 0 && multi_list.multi[r->bandid - 1] &&
+              idx < multi_list.n_multi[r->bandid - 1])
+            multi = multi_worked_get(&multi_list, r->bandid - 1, idx) ? 0 : 1;
+        }
+      }
+      portENTER_CRITICAL(&s_op_check_mux);
+      if (s_op_check.generation == snapshot.generation) {
+        s_op_check.dupe = is_dupe;
+        s_op_check.multi = multi;
+        s_op_check.state = confirmed ? 3 : 4;
+      }
+      portEXIT_CRITICAL(&s_op_check_mux);
+    }
+  }
   if (!s_web_ui_queue) return;
   WebUiCommand cmd;
   int budget=8;
@@ -310,6 +360,74 @@ void process_web_ui_queue() {
       loadWPM(cw_spd);
       save_settings("");
       show_cw_spd();
+    } else if (cmd.type == WEB_UI_FREQ_STEP) {
+      if (cmd.radio_index < 0 || cmd.radio_index >= N_RADIO) continue;
+      radio = &radio_list[cmd.radio_index];
+      if (!radio->enabled || !radio->rig_spec || radio->ptt_stat != 0 ||
+          so2r.sequence_stat() != SO2R::Default) continue;
+      const int32_t unit_step = (cmd.value == -1 || cmd.value == 1)
+          ? (100 / FREQ_UNIT) : freq_width_mode(radio->opmode);
+      if (unit_step <= 0) continue;
+      const int64_t target = (int64_t)radio->freq +
+          (cmd.value < 0 ? -unit_step : unit_step);
+      if (target <= 0 || target > UINT32_MAX) continue;
+      if (freq2bandid((unsigned int)target) != radio->bandid) continue;
+      set_frequency_rig_radio((unsigned int)target, radio);
+      request_display_update_on_demand();
+      request_bandmap_update_on_demand();
+    } else if (cmd.type == WEB_UI_PRECHECK) {
+      OpPrecheck snapshot;
+      portENTER_CRITICAL(&s_op_check_mux);
+      snapshot = s_op_check;
+      portEXIT_CRITICAL(&s_op_check_mux);
+      if (snapshot.state != 1 || snapshot.radio != cmd.radio_index ||
+          snapshot.radio < 0 || snapshot.radio >= N_RADIO) continue;
+      radio = &radio_list[snapshot.radio];
+      // MAIN-local DUPE DB (HW3 AUTO or explicit MAIN) must be queried
+      // locally.  The background exact API is SUBCPU-only.
+      if (dupechk && dupechk->dupechk_at == 0) {
+        bool valid = radio->enabled && radio->bandid > 0;
+        bool is_dupe = false;
+        if (valid) {
+          is_dupe = dupe_check_nocallhist(
+              snapshot.call, bandmode_param(radio->bandid, radio->modetype),
+              plogw->mask);
+        }
+        int8_t multi = -1;
+        if (valid && snapshot.exch[0] && radio->bandid <= N_BAND) {
+          char exchange[LEN_EXCH + 1];
+          strlcpy(exchange, snapshot.exch, sizeof(exchange));
+          int idx = multi_check(exchange, radio->bandid);
+          if (idx >= 0 && multi_list.multi[radio->bandid - 1] &&
+              idx < multi_list.n_multi[radio->bandid - 1])
+            multi = multi_worked_get(&multi_list, radio->bandid - 1, idx) ? 0 : 1;
+        }
+        portENTER_CRITICAL(&s_op_check_mux);
+        if (s_op_check.generation == snapshot.generation) {
+          s_op_check.dupe = is_dupe;
+          s_op_check.multi = multi;
+          s_op_check.state = valid ? 3 : 4;
+        }
+        portEXIT_CRITICAL(&s_op_check_mux);
+        continue;
+      }
+      // SUBCPU mode: a Bandmap query may own the remote slot.
+      bandmap_dupe_yield_to_op();
+      bool started = radio->enabled && radio->bandid > 0 &&
+          dupechk_background_exact_start(
+              snapshot.call, bandmode_param(radio->bandid, radio->modetype),
+              plogw->mask);
+      portENTER_CRITICAL(&s_op_check_mux);
+      if (s_op_check.generation == snapshot.generation) {
+        // A busy slot/backoff is transient, not an unavailable result.
+        s_op_check.state = started ? 2 :
+            ((uint32_t)(millis() - snapshot.queued_at) > 4500U ? 4 : 1);
+      }
+      portEXIT_CRITICAL(&s_op_check_mux);
+      if (!started && s_op_check.state == 1) {
+        // Retry in a later main-loop iteration, not a tight loop.
+        enqueue_web_ui(cmd);
+      }
     } else if (cmd.type == WEB_UI_CQSP_TOGGLE) {
       if (cmd.radio_index < 0 || cmd.radio_index >= N_RADIO) continue;
       radio = &radio_list[cmd.radio_index];
@@ -1614,11 +1732,56 @@ const char *settings_page_html = R"rawliteral(
     <div>Equivalent keyboard command: <code>OLDEST10</code> for 10 minutes.</div>
   </div>
 
+  <div class="setting">
+    <label>Cluster spot filter (both connections)</label>
+    <label><input type="checkbox" id="spot_ja"> JA calls only</label>
+    <label><input type="checkbox" id="spot_hist"> CALLHIST calls only</label>
+    <label><input type="checkbox" id="spot_port"> Allow /1, /P, etc.</label>
+    <button type="button" onclick="applySpotFilter()">Apply</button>
+    <small>Use the existing Save button to persist this setting.</small>
+    <span id="spot_filter_status"></span>
+  </div>
+  <div class="setting">
+    <label for="callhist_web_file">Call History file (MAIN)</label>
+    <input id="callhist_web_file" type="text" maxlength="12" value="CALLHIST.PCK"
+           style="width:12em" placeholder="NAME.PCK">
+    <button type="button" onclick="loadCallhistWeb()">Load Callhist</button>
+    <button type="button" onclick="callhistWebStatus()">Status</button>
+    <small>Upload .PCK on the Home page first. No automatic polling.</small>
+    <span id="callhist_web_status" role="status"></span>
+  </div>
   <form id="settingsForm">
     %SETTINGS_INPUTS%
   </form>
   <p id="status"></p>
 <script>
+function callhistWebStatus() {
+  fetch('/api/callhist/status', {cache:'no-store'}).then(r=>r.text())
+    .then(t=>document.getElementById('callhist_web_status').textContent=t)
+    .catch(()=>document.getElementById('callhist_web_status').textContent='Status unavailable');
+}
+function loadCallhistWeb() {
+  const name=document.getElementById('callhist_web_file').value.trim();
+  const status=document.getElementById('callhist_web_status');
+  status.textContent='Submitting...';
+  fetch('/api/callhist/load?name='+encodeURIComponent(name),{cache:'no-store'})
+    .then(r=>r.text().then(t=>{status.textContent=t;}))
+    .catch(()=>status.textContent='Request failed');
+}
+function applySpotFilter() {
+  let flags = (document.getElementById('spot_ja').checked ? 1 : 0) |
+              (document.getElementById('spot_hist').checked ? 2 : 0) |
+              (document.getElementById('spot_port').checked ? 4 : 0);
+  fetch('/set_cluster_spot_filter?flags=' + flags)
+    .then(r=>r.text()).then(t=>document.getElementById('spot_filter_status').textContent=t)
+    .catch(()=>document.getElementById('spot_filter_status').textContent='Failed');
+}
+fetch('/get_cluster_spot_filter').then(r=>r.text()).then(t=>{
+  const f = Number(t);
+  document.getElementById('spot_ja').checked = !!(f & 1);
+  document.getElementById('spot_hist').checked = !!(f & 2);
+  document.getElementById('spot_port').checked = !!(f & 4);
+}).catch(()=>{});
 function updateBandmapLifetime() {
   const input = document.getElementById('bandmap_lifetime');
   const value = encodeURIComponent(input.value);
@@ -2730,6 +2893,48 @@ static void setupContestPageHandler() {
 
 //AsyncWebServer web_server(80);
 
+// Only fixed-size state is shared between AsyncTCP and the main loop.
+// The loader is deferred until its HTTP response has drained and heap is safe.
+static portMUX_TYPE web_callhist_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint8_t web_callhist_state = 0; // idle, queued, loading, done, failed
+static char web_callhist_name[13] = "";
+static int web_callhist_count = 0;
+static uint32_t web_callhist_queued_ms = 0;
+
+void process_web_callhist_load() {
+  if (web_callhist_state != 1) return;
+  if ((uint32_t)(millis() - web_callhist_queued_ms) < 800) return;
+  // Do not compete with outstanding AsyncTCP messages or a tight internal heap.
+  if (asyncTCPQueueMessagesWaiting() != 0 ||
+      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 24576 ||
+      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 12288)
+    return;
+  char name[13];
+  portENTER_CRITICAL(&web_callhist_mux);
+  if (web_callhist_state != 1) {
+    portEXIT_CRITICAL(&web_callhist_mux);
+    return;
+  }
+  strlcpy(name, web_callhist_name, sizeof(name));
+  web_callhist_state = 2;
+  portEXIT_CRITICAL(&web_callhist_mux);
+
+  // The cluster filter uses MAIN's callhist_lookup_exact. Do not silently
+  // switch storage modes or allocate a second table when SUBCPU is selected.
+  if (callhist_at != 0) {
+    web_callhist_state = 4;
+    return;
+  }
+  // Reuse PKB/SD runtime. This legacy loader is synchronous; expect a brief
+  // main-loop pause during the actual load, but never inside AsyncTCP.
+  set_callhistfn(name);
+  const int count = read_callhist_list(callhistfn);
+  portENTER_CRITICAL(&web_callhist_mux);
+  web_callhist_count = count;
+  web_callhist_state = count > 0 ? 3 : 4;
+  portEXIT_CRITICAL(&web_callhist_mux);
+}
+
 void setupSettingsPageHandler() {
   web_server.on("/settings", HTTP_GET, [](AsyncWebServerRequest *request) {
     if (!web_lowmem_admit_heavy(request, "/settings")) return;
@@ -3022,6 +3227,84 @@ void setupSettingsPageHandler() {
     response->addHeader("Cache-Control", "no-store");
     request->send(response);
   });
+
+  web_server.on("/api/callhist/load", HTTP_GET,
+    [](AsyncWebServerRequest *request) {
+      if (!request->hasParam("name")) {
+        request->send(400,"text/plain","Missing name"); return;
+      }
+      const String &input=request->getParam("name")->value();
+      const size_t n=input.length();
+      if (n<1 || n>12) {
+        request->send(400,"text/plain","Use NAME or NAME.PCK"); return;
+      }
+      char name[13];
+      for (size_t i=0;i<n;i++) {
+        char c=input[i];
+        if (c>='a' && c<='z') c-='a'-'A';
+        if (!((c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_' || c=='.')) {
+          request->send(400,"text/plain","Invalid filename"); return;
+        }
+        name[i]=c;
+      }
+      name[n]=0;
+      const char *dot=strchr(name,'.');
+      if ((dot && (strcmp(dot,".PCK")!=0 || dot==name || (size_t)(dot-name)>8)) ||
+          (!dot && n>8)) {
+        request->send(400,"text/plain","Expected NAME or NAME.PCK"); return;
+      }
+      if (callhist_at != 0) {
+        request->send(409,"text/plain","CALLHIST is configured for SUBCPU; MAIN is required for spot filter"); return;
+      }
+      portENTER_CRITICAL(&web_callhist_mux);
+      const bool available=web_callhist_state!=1 && web_callhist_state!=2;
+      if (available) {
+        strlcpy(web_callhist_name,name,sizeof(web_callhist_name));
+        web_callhist_count=0;
+        web_callhist_queued_ms=millis();
+        web_callhist_state=1;
+      }
+      portEXIT_CRITICAL(&web_callhist_mux);
+      request->send(available?202:409,"text/plain",available?"Queued; press Status to check":"Load already pending");
+    });
+  web_server.on("/api/callhist/status", HTTP_GET,
+    [](AsyncWebServerRequest *request) {
+      char result[96];
+      char name[13];
+      int count;
+      uint8_t state;
+      portENTER_CRITICAL(&web_callhist_mux);
+      state=web_callhist_state;
+      count=web_callhist_count;
+      strlcpy(name,web_callhist_name,sizeof(name));
+      portEXIT_CRITICAL(&web_callhist_mux);
+      if (state==0) snprintf(result,sizeof(result),"No Web load requested");
+      else if (state==1) snprintf(result,sizeof(result),"Queued %s (waiting for safe heap)",name);
+      else if (state==2) snprintf(result,sizeof(result),"Loading %s",name);
+      else if (state==3) snprintf(result,sizeof(result),"Loaded %s: %d entries",name,count);
+      else snprintf(result,sizeof(result),"Load failed for %s (check console / CALLHIST mode)",name);
+      request->send(200,"text/plain",result);
+    });
+
+  // Only update an integer: no SD I/O or settings serialization in this callback.
+  web_server.on("/get_cluster_spot_filter", HTTP_GET,
+    [](AsyncWebServerRequest *request) {
+      char buf[8];
+      snprintf(buf, sizeof(buf), "%d", cluster_spot_filter_flags & 7);
+      request->send(200, "text/plain", buf);
+    });
+  web_server.on("/set_cluster_spot_filter", HTTP_GET,
+    [](AsyncWebServerRequest *request) {
+      if (!request->hasParam("flags")) {
+        request->send(400, "text/plain", "Missing flags"); return;
+      }
+      const String &v = request->getParam("flags")->value();
+      if (v.length() != 1 || v[0] < '0' || v[0] > '7') {
+        request->send(400, "text/plain", "Invalid flags (0..7)"); return;
+      }
+      cluster_spot_filter_flags = v[0] - '0';
+      request->send(200, "text/plain", "Applied; press Save to persist");
+    });
 
   web_server.on("/set_bandmap_lifetime", HTTP_GET,
                 [](AsyncWebServerRequest *request) {
@@ -4653,6 +4936,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 <p><a href="/contests?lang=ja">Contest settings (jp)</a> <a href="/contests?lang=en">(en)</a></p>
 <p><a href="/rigs">/rigs</a> View/Edit RIG Settings</p>
 <p><a href="/bandmap">/bandmap</a> Multi-band Bandmap</p>
+<p><a href="/ble">/ble</a> Bluetooth keyboard settings (Classic HID / BLE HID)</p>
 <p><a href="https://github.com/JK1DVP/dvplogger/blob/main/DVPlogger_manual_260827.pdf">Manual DVPlogger_manual_260827.pdf</a></p>
 <p><a href="/op">/op</a> Web Opeartion Window</p>
 <p><a href="/sat">/sat</a> Satellite Operation Helper</p>
@@ -5273,7 +5557,15 @@ const char oppage_html[] PROGMEM =R"rawliteral(
     <button id="b_band_10" type="button" onclick="selectBand(10)" style="background-color: gray;">1200</button>
 </div>
 
-<div id="radioDisplay">10:08:07       Radio:0 S&amp;P Freq:   1.801.00 Hz Mode: USB</div> <!-- Radio 状態を表示する部分 -->
+<div id="radioDisplay">10:08:07       Radio:0 S&amp;P Freq:   1.801.00 Hz Mode: USB</div>
+<div class="button-container" aria-label="Frequency tuning">
+  <label>Frequency:</label>
+  <button type="button" onclick="stepFrequency(-1)">-100 Hz</button>
+  <button type="button" onclick="stepFrequency(1)">+100 Hz</button>
+  <button type="button" onclick="stepFrequency(-2)">-MODE STEP</button>
+  <button type="button" onclick="stepFrequency(2)">+MODE STEP</button>
+  <span id="freqStepMessage" aria-live="polite"></span>
+</div> <!-- Radio 状態を表示する部分 -->
 
 <div class="button-container">
     <button type="button" onclick="sendKeyCode(27)">ESC</button>
@@ -5287,13 +5579,13 @@ const char oppage_html[] PROGMEM =R"rawliteral(
 <div class="form-container">
    <label for="edit_0">Call:</label>
    <input type="text" id="edit_0" data-index="0" size="11" enterkeyhint="go" autocomplete="off" autocapitalize="characters" spellcheck="false">
-   <button type="button" onclick="sendEnter(0)"> ⏎ </button>
+   <button type="button" onclick="sendEnter(0)"> ⏎ </button> <span id="opDupeStatus">DUPE: —</span>
 </div>
 <div class="form-container">
    <label for="edit_1">Recv:</label>
    <input type="text" id="edit_2" data-index="2" size="3" inputmode="numeric" enterkeyhint="next"> <!-- received rst -->
    <input type="text" id="edit_1" data-index="1" size="11" enterkeyhint="go" autocomplete="off" autocapitalize="characters" spellcheck="false"> <!-- received exch -->
-   <button type="button" onclick="sendEnter(1)"> ⏎ </button>
+   <button type="button" onclick="sendEnter(1)"> ⏎ </button> <span id="opMultiStatus">MULTI: —</span>
    <button type="button" onclick="sendEnter(1, true)">Log (No TX)</button>
 </div>
 <div class="form-container" style="display:flex;flex-wrap:wrap;gap:0.35em;align-items:center;">
@@ -5480,6 +5772,57 @@ let opStatusFetching = false;
 let opFastPollUntil = 0;
 let opPollTimer = null;
 let opSelectedRadio = 0;
+async function stepFrequency(step) {
+  const message = document.getElementById('freqStepMessage');
+  try {
+    const response = await fetch(
+      `/rig_key?command=freq_step&radio=${encodeURIComponent(opSelectedRadio)}&step=${step}`,
+      {cache:'no-store'});
+    if (!response.ok) throw new Error(await response.text());
+    message.textContent = '';
+    setTimeout(() => fetchStatus(99, 'radioDisplay'), 200);
+  } catch (error) {
+    message.textContent = 'QSY failed: ' + error.message;
+  }
+}
+let opCheckTimer = null;
+let opCheckSerial = 0;
+function scheduleOpPrecheck() {
+  clearTimeout(opCheckTimer);
+  const serial = ++opCheckSerial;
+  const call = document.getElementById('edit_0').value.trim().toUpperCase();
+  const exch = document.getElementById('edit_1').value.trim().toUpperCase();
+  const dupe = document.getElementById('opDupeStatus');
+  const multi = document.getElementById('opMultiStatus');
+  dupe.textContent = call.length >= 3 ? 'DUPE: checking...' : 'DUPE: —';
+  multi.textContent = 'MULTI: —';
+  if (call.length < 3) return;
+  const radio = opSelectedRadio;
+  opCheckTimer = setTimeout(async () => {
+    const url = `/op_precheck?call=${encodeURIComponent(call)}&exch=${encodeURIComponent(exch)}&radio=${radio}`;
+    for (let n = 0; n < 40 && serial === opCheckSerial; ++n) {
+      try {
+        const response = await fetch(url, {cache:'no-store'});
+        if (serial !== opCheckSerial) return;
+        if (response.status === 409 || response.status === 202) {
+          await new Promise(r => setTimeout(r, 150)); continue;
+        }
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const data = await response.json();
+        if (data.status === 'checking') {
+          await new Promise(r => setTimeout(r, 150)); continue;
+        }
+        dupe.textContent = data.status === 'ready'
+          ? (data.dupe ? 'DUPE' : 'NEW') : 'CHECK UNAVAILABLE';
+        multi.textContent = data.status === 'ready'
+          ? (data.multi === 1 ? 'NEW MULTI' : data.multi === 0 ? 'WORKED MULTI' : 'MULTI: —')
+          : 'MULTI: —';
+        return;
+      } catch (e) { dupe.textContent = 'CHECK UNAVAILABLE'; return; }
+    }
+    if (serial === opCheckSerial) dupe.textContent = 'CHECK UNAVAILABLE';
+  }, 200);
+}
 let opRadioSelectionPendingUntil = 0;
 const OP_DEBUG = false;
 
@@ -5534,7 +5877,7 @@ async function fetchOpStatus() {
     selectStatusButton('b_band', fields[14]);
     selectStatusButton('b_radio_mode', fields[16]);
     const wpmInput = document.getElementById('cw_wpm');
-    if (wpmInput && document.activeElement !== wpmInput && wpmInput.value !== fields[17]) {
+    if (wpmInput && document.activeElement !== wpmInput && Date.now() >= wpmPendingUntil && wpmInput.value !== fields[17]) {
       wpmInput.value = fields[17];
     }
     updateToneCwButton(fields[18]);
@@ -5719,18 +6062,20 @@ function sendCwMessage() {
     .catch(error => console.error('CW / Voice send failed:', error));
 }
 
+let wpmPendingUntil = 0;
 function setCwWpm() {
   const input = document.getElementById('cw_wpm');
   const value = Number(input.value);
   if (!Number.isFinite(value)) return;
+  wpmPendingUntil = Date.now() + 2500;
   requestFastOpPolling(2000);
   fetch(`/rig_key?command=wpm&value=${encodeURIComponent(value)}`)
     .then(res => res.text().then(text => ({ok: res.ok, text})))
     .then(result => {
       if (!result.ok) throw new Error(result.text);
-      setTimeout(fetchOpStatus, 100);
+      setTimeout(fetchOpStatus, 2600);
     })
-    .catch(error => console.error('WPM update failed:', error));
+    .catch(error => { wpmPendingUntil = 0; console.error('WPM update failed:', error); });
 }
 
 function updateToneCwButton(enabled) {
@@ -5798,8 +6143,14 @@ async function syncQsoFieldWithoutEnter(index) {
 document.addEventListener("DOMContentLoaded", () => {
   const callInput = document.getElementById('edit_0');
   const exchInput = document.getElementById('edit_1');
-  if (callInput) callInput.addEventListener('blur', () => syncQsoFieldWithoutEnter(0));
-  if (exchInput) exchInput.addEventListener('blur', () => syncQsoFieldWithoutEnter(1));
+  if (callInput) {
+    callInput.addEventListener('blur', () => syncQsoFieldWithoutEnter(0));
+    callInput.addEventListener('input', scheduleOpPrecheck);
+  }
+  if (exchInput) {
+    exchInput.addEventListener('blur', () => syncQsoFieldWithoutEnter(1));
+    exchInput.addEventListener('input', scheduleOpPrecheck);
+  }
   const cwMessage = document.getElementById('cw_message');
   const cwWpm = document.getElementById('cw_wpm');
   if (cwMessage) cwMessage.addEventListener('keydown', event => {
@@ -7024,6 +7375,7 @@ static void send_web_location_json(AsyncWebServerRequest *request) {
 
 void init_webserver() {
   web_heap_point("before web handlers");
+  ble_setup_web(web_server);
 
   web_server.on("/api/storage", HTTP_GET, [](AsyncWebServerRequest *request) {
     const uint32_t trace_id = web_trace_begin("/api/storage");
@@ -8433,6 +8785,7 @@ web_server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
         case 4: {
           snprintf(tmp, sizeof(tmp), "HW%d", JK1DVPLOG_HWVER);
           add_row(F("ハードウェア"), F("Hardware"), tmp);
+          add_row(F("ファームウェア"), F("Firmware version"), "v" DVP_RELEASE_VERSION);
           snprintf(tmp, sizeof(tmp), "%s %s", __DATE__, __TIME__);
           add_row(F("ビルド日時"), F("Build date/time"), tmp);
           const uint32_t seconds = millis() / 1000UL;
@@ -8540,6 +8893,64 @@ web_server.on("/op", HTTP_GET, [](AsyncWebServerRequest *request) {
   send_progmem_stream(request, "text/html; charset=utf-8", oppage_html, "/op");
 });
 
+web_server.on("/op_precheck", HTTP_GET, [](AsyncWebServerRequest *req) {
+  if (!req->hasParam("call") || !req->hasParam("radio")) {
+    req->send(400, "text/plain", "Missing call/radio"); return;
+  }
+  const String call = req->getParam("call")->value();
+  const String exch = req->hasParam("exch") ? req->getParam("exch")->value() : "";
+  const String radio_arg = req->getParam("radio")->value();
+  if (radio_arg.length() != 1 || radio_arg[0] < '0' ||
+      radio_arg[0] >= '0' + N_RADIO || call.length() < 3 ||
+      call.length() > LEN_CALLSIGN || exch.length() > LEN_EXCH) {
+    req->send(400, "text/plain", "Invalid precheck"); return;
+  }
+  for (size_t i = 0; i < call.length(); ++i) {
+    char c = call[i];
+    if (!(isalnum((unsigned char)c) || c == '/')) {
+      req->send(400, "text/plain", "Invalid callsign"); return;
+    }
+  }
+  const int radio = radio_arg[0] - '0';
+  OpPrecheck snapshot;
+  portENTER_CRITICAL(&s_op_check_mux);
+  snapshot = s_op_check;
+  portEXIT_CRITICAL(&s_op_check_mux);
+  if (snapshot.radio != radio || strcmp(snapshot.call, call.c_str()) ||
+      strcmp(snapshot.exch, exch.c_str())) {
+    if (snapshot.state == 2) {
+      req->send(409, "text/plain", "Busy"); return;
+    }
+    portENTER_CRITICAL(&s_op_check_mux);
+    ++s_op_check.generation;
+    strlcpy(s_op_check.call, call.c_str(), sizeof(s_op_check.call));
+    strlcpy(s_op_check.exch, exch.c_str(), sizeof(s_op_check.exch));
+    s_op_check.radio = radio;
+    s_op_check.state = 1;
+    s_op_check.queued_at = millis();
+    s_op_check.multi = -1;
+    portEXIT_CRITICAL(&s_op_check_mux);
+    WebUiCommand cmd{};
+    cmd.type = WEB_UI_PRECHECK;
+    cmd.radio_index = radio;
+    if (!enqueue_web_ui(cmd)) {
+      portENTER_CRITICAL(&s_op_check_mux);
+      s_op_check.state = 4;
+      portEXIT_CRITICAL(&s_op_check_mux);
+      req->send(503, "text/plain", "Queue full"); return;
+    }
+    req->send(202, "application/json", "{\"status\":\"checking\"}");
+    return;
+  }
+  char payload[96];
+  snprintf(payload, sizeof(payload),
+           "{\"status\":\"%s\",\"dupe\":%s,\"multi\":%d}",
+           snapshot.state == 3 ? "ready" :
+           snapshot.state == 4 ? "unavailable" : "checking",
+           snapshot.dupe ? "true" : "false", snapshot.multi);
+  req->send(200, "application/json", payload);
+});
+
 web_server.on("/rig_key", HTTP_GET, [](AsyncWebServerRequest *req) {
   char response_string[100];
   strcpy(response_string,"");
@@ -8563,6 +8974,28 @@ web_server.on("/rig_key", HTTP_GET, [](AsyncWebServerRequest *req) {
     // rig name change
     command = req->getParam("command")->value();
     webLog.print("command:");webLog.println(command);
+    if (command == "freq_step") {
+      if (!req->hasParam("radio") || !req->hasParam("step")) {
+        req->send(400, "text/plain", "Missing radio/step"); return;
+      }
+      const String radio_arg = req->getParam("radio")->value();
+      const String step_arg = req->getParam("step")->value();
+      if (radio_arg.length() != 1 || radio_arg[0] < '0' ||
+          radio_arg[0] > '0' + N_RADIO - 1 ||
+          (step_arg != "-2" && step_arg != "-1" &&
+           step_arg != "1" && step_arg != "2")) {
+        req->send(400, "text/plain", "Invalid radio/step"); return;
+      }
+      WebUiCommand cmd{};
+      cmd.type = WEB_UI_FREQ_STEP;
+      cmd.radio_index = radio_arg[0] - '0';
+      cmd.value = step_arg.toInt();
+      if (!enqueue_web_ui(cmd)) {
+        req->send(503, "text/plain", "Web UI queue full"); return;
+      }
+      req->send(202, "text/plain", "Frequency step queued");
+      return;
+    }
     if (command == "cqsp") {
       WebUiCommand cmd{};
       cmd.type = WEB_UI_CQSP_TOGGLE;

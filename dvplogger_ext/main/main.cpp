@@ -26,6 +26,7 @@
 #include <Wire.h>
 #include "Ticker.h"
 #include "keyboard.h"
+#include "ble_hid_probe.h"
 #include "mux_transport.h"
 
 //////
@@ -209,6 +210,79 @@ void control_pkt_handler(struct mux_packet *packet)
     const char *pong = "chpong";
     mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL, MUX_PORT_MAIN_BRD_CTRL,
                            (unsigned char *)pong, strlen(pong));
+    return;
+  }
+  if (packet->idx == 10 && memcmp(packet->buf,"btfnlock:1",10)==0) {
+    ble_hid_probe_bt_fnlock_set(1); return;
+  }
+  if (packet->idx == 10 && memcmp(packet->buf,"btfnlock:0",10)==0) {
+    ble_hid_probe_bt_fnlock_set(0); return;
+  }
+  if (packet->idx == 10 && memcmp(packet->buf,"btfnlock:?",10)==0) {
+    ble_hid_probe_bt_fnlock_set(-1); return;
+  }
+  if (packet->idx == 7 && memcmp(packet->buf,"btraw:1",7)==0) {
+    ble_hid_probe_bt_raw_set(true); return;
+  }
+  if (packet->idx == 7 && memcmp(packet->buf,"btraw:0",7)==0) {
+    ble_hid_probe_bt_raw_set(false); return;
+  }
+  if (packet->idx == 8 && memcmp(packet->buf,"btauto:1",8)==0) {
+    ble_hid_probe_classic_auto_set(true); return;
+  }
+  if (packet->idx == 8 && memcmp(packet->buf,"btauto:0",8)==0) {
+    ble_hid_probe_classic_auto_set(false); return;
+  }
+  if (packet->idx == 8 && memcmp(packet->buf,"btauto:?",8)==0) {
+    ble_hid_probe_classic_auto_status(); return;
+  }
+  if (packet->idx == 6 && memcmp(packet->buf,"btscan",6)==0) {
+    bool ok = ble_hid_probe_classic_scan();
+    const char *msg = ok ? "bleprobe:btscan queued" : "bleprobe:btscan unavailable";
+    mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL,MUX_PORT_MAIN_BRD_CTRL,(unsigned char*)msg,strlen(msg));
+    return;
+  }
+  if (packet->idx == 26 && memcmp(packet->buf,"btforget:",9)==0) {
+    char address[18] = {}; memcpy(address,packet->buf+9,17);
+    bool ok = ble_hid_probe_classic_forget(address);
+    const char *msg = ok ? "bleprobe:conn forget queued" : "bleprobe:conn forget rejected (disconnect first)";
+    mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL,MUX_PORT_MAIN_BRD_CTRL,(unsigned char*)msg,strlen(msg));
+    return;
+  }
+  if (packet->idx == 27 && memcmp(packet->buf,"btconnect:",10)==0) {
+    char address[18] = {};
+    memcpy(address, packet->buf+10, 17);
+    const bool ok = ble_hid_probe_connect_classic(address);
+    const char *reply = ok ? "bleprobe:conn Classic HID request accepted" :
+                             "bleprobe:conn Classic HID request rejected";
+    mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL,MUX_PORT_MAIN_BRD_CTRL,
+                           (unsigned char*)reply,strlen(reply));
+    return;
+  }
+  if (packet->idx >= 30 && memcmp(packet->buf,"bleconnect:",11)==0) {
+    char address[18]={}; unsigned type=0;
+    // MAC contains colons: parse from fixed 17-character address instead.
+    memcpy(address,packet->buf+11,17); address[17]=0;
+    const char *t = packet->buf+28;
+    type = (t[0]==':' && t[1]>='0' && t[1]<='3') ? t[1]-'0' : 255;
+    const bool ok = ble_hid_probe_connect(address,(int)type);
+    const char *reply = ok?"bleprobe:conn request accepted":"bleprobe:conn request rejected";
+    mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL,MUX_PORT_MAIN_BRD_CTRL,
+                           (unsigned char*)reply,strlen(reply));
+    return;
+  }
+  if (packet->idx == 13 && memcmp(packet->buf,"bledisconnect",13)==0) {
+    const bool ok = ble_hid_probe_disconnect();
+    const char *reply = ok?"bleprobe:conn disconnect requested":"bleprobe:conn no connected keyboard";
+    mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL,MUX_PORT_MAIN_BRD_CTRL,
+                           (unsigned char*)reply,strlen(reply));
+    return;
+  }
+  if (packet->idx == 7 && memcmp(packet->buf, "blescan", 7) == 0) {
+    const bool started = ble_hid_probe_rescan();
+    const char *reply = started ? "bleprobe:scan started" : "bleprobe:scan unavailable";
+    mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL, MUX_PORT_MAIN_BRD_CTRL,
+                           (unsigned char *)reply, strlen(reply));
     return;
   }
   if (strncmp(packet->buf, "kbdiag:", 7) == 0) {
@@ -424,6 +498,7 @@ void setup() {
   //  Serial.begin(38400);
   //  SerialBT.setRxBufferSize(512);  
   SerialBT.begin(device_name);  //Bluetooth device name
+  ble_hid_probe_init(); // disabled by default; does not alter existing SPP
   //SerialBT.deleteAllBondedDevices(); // Uncomment this to delete paired devices; Must be called after begin
   Serial.printf("The device with name \"%s\" is started.\nNow you can pair it with Bluetooth!\n", device_name.c_str());
 
@@ -539,6 +614,7 @@ void loop() {
   service_mux_transport();
   const uint32_t keyboard_started = micros();
   loop_keyboard();
+  ble_hid_probe_loop();
   const uint32_t keyboard_us = micros() - keyboard_started;
   subprof_update_max(subprof.max_keyboard_us, keyboard_us);
   if (keyboard_us >= 5000) subprof.slow_keyboard++;

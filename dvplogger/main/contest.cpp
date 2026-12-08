@@ -32,6 +32,7 @@
 #include "multi.h"
 #include "display.h"
 #include "contest.h"
+#include "ja0_rules.h"
 #include "qso.h"
 #include "so2r.h"
 #include "user_contest_md.h"
@@ -95,6 +96,8 @@ const struct contest_definition contest_defs[N_CONTEST+1] = {
   {33,"JA5Out" ,CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_ja5out,-1,-1,NULL,-1,-1 },      
   {34,"JA5Int" ,CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_ja5int,-1,-1,NULL,-1,-1 },
   {35,"Shiga",CW_PH_DUPE_NG,1,(MULTI_TYPE_KENNAI | (23<<8)),&multi_acag,-1,-1,  NULL,-1,-1 }, // 23 is Shiga Ken number
+  {45,"OsakaInt",CW_PH_DUPE_NG,1,(MULTI_TYPE_OSAKA_INT | (25<<8)),&multi_acag,-1,-1,NULL,-1,-1 }, // Osaka in-prefecture, optional Y/X
+  {46,"OsakaOut",CW_PH_DUPE_NG,1,(MULTI_TYPE_OSAKA_OUT | (25<<8)),&multi_acag,-1,-1,NULL,-1,-1 }, // Osaka out-of-prefecture, optional Y/X
   {36,"AomoriInt",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_aomori_int,-1,-1,  NULL,-1,-1 }, 
   {41,"AomoriOut",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_aomori_out,-1,-1,  NULL,-1,-1 }, 
   {38,"IburiHidakaOut",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_iburihidakaout,-1,-1,  NULL,-1,-1 }, 
@@ -102,6 +105,16 @@ const struct contest_definition contest_defs[N_CONTEST+1] = {
   {39,"KagoshimaOut",CW_PH_DUPE_OK,1,(MULTI_TYPE_KENGAI_KJ | (46<<8)),&multi_acag,-1,-1,  NULL,-1,-1 }, // 46 is Kagoshima Ken number
   {40,"KagoshimaInt",CW_PH_DUPE_OK,1,(MULTI_TYPE_KENNAI_KJ | (46<<8)),&multi_acag,-1,-1,  NULL,-1,-1 }, // 46 is Kagoshima Ken number
   {42,"GigaContest",CW_PH_DUPE_OK,1,MULTI_TYPE_NORMAL,&multi_giga0area,-1,-1,  NULL,-1,-1 }, 
+  {47,"JA9HFInt",CW_PH_DUPE_NG,1,(MULTI_TYPE_AREA_INT | (AREA_JA9<<8)),&multi_acag,-1,-1,NULL,-1,-1 },
+  {48,"JA9HFOut",CW_PH_DUPE_NG,1,(MULTI_TYPE_AREA_OUT | (AREA_JA9<<8)),&multi_acag,-1,-1,NULL,-1,-1 },
+  // All Kyushu: inside stations work all Japan; outside stations work only Kyushu/Okinawa.
+  // Exchanges are JCC/JCG/ward (inside area) or prefecture/region (outside area), no power suffix.
+  {49,"JA6Int",CW_PH_DUPE_NG,1,(MULTI_TYPE_AREA_INT | (AREA_KYUSHU<<8)),&multi_acag,-1,-1,NULL,-1,-1 },
+  {50,"JA6Out",CW_PH_DUPE_NG,1,(MULTI_TYPE_AREA_OUT | (AREA_KYUSHU<<8)),&multi_acag,-1,-1,NULL,-1,-1 },
+  // ALL JA0: three independent single-band contests, callsign-derived multipliers.
+  {51,"JA0-35",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
+  {52,"JA0-7", CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
+  {53,"JA0-18",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
   { -1,""         ,0   ,0,0,NULL,-1,-1,NULL,-1,-1  }
 };
 //  { 0,"NOMULTI"   ,CW_PH_DUPE_NG,1,0,&multi_test_line,-1,-1,NULL,-1,-1 }, 
@@ -170,6 +183,9 @@ struct contest_selection {
 static contest_selection active_contest = {0, ""};
 static contest_selection previous_contest = {0, ""};
 static bool active_contest_valid = false;
+// Pending user-visible notification.  Startup restoration is intentionally silent.
+static char contest_change_message[160] = "";
+
 static bool previous_contest_valid = false;
 static bool suppress_contest_history = false;
 static bool contest_history_loaded = false;
@@ -368,6 +384,16 @@ static void note_contest_selection(int id, const char *name) {
   }
   if (same_contest(active_contest, next)) return;
 
+  // Capture the previous selection BEFORE changing the active contest.
+  // Also log changes caused by non-keyboard paths (web, serial, etc.).
+  snprintf(contest_change_message, sizeof(contest_change_message),
+           "CONTEST CHANGED\n%.50s ->\n%.50s", active_contest.name, next.name);
+  if (plogw->ostream) {
+    plogw->ostream->printf("CONTEST CHANGE: id=%d name=%s -> id=%d name=%s\n",
+                            active_contest.id, active_contest.name,
+                            next.id, next.name);
+  }
+
   if (!suppress_contest_history) {
     previous_contest = active_contest;
     previous_contest_valid = true;
@@ -375,6 +401,15 @@ static void note_contest_selection(int id, const char *name) {
   active_contest = next;
   set_dupechk_contest_id(current_contest_dupe_id_impl());
   save_contest_history();
+}
+
+// The left OLED is also the bandmap.  Keep this popup short: the existing
+// info display timer restores the bandmap as soon as it expires.
+static void show_contest_change_message() {
+  if (!contest_change_message[0]) return;
+  upd_display_info_flash(contest_change_message);
+  info_disp.timer = 2000;
+  contest_change_message[0] = '\0';
 }
 
 }  // namespace
@@ -607,6 +642,7 @@ void set_contest_id() {
     if (start_user_md_contest(plogw->contest_name + 2)) {
       apply_contest_runtime_preset(target_name);
       note_contest_selection(plogw->contest_id, target_name);
+      show_contest_change_message();
     }
     return;
   }
@@ -626,6 +662,9 @@ void set_contest_id() {
       plogw->multi_type=contest_defs[i].multi_type;
       plogw->cw_pts=contest_defs[i].cw_pts;
       // set multi
+      if (ja0_contest(plogw->contest_id)) {
+        init_multi(NULL, -1, -1); // ALL JA0 uses index/bitset, no string table
+      }
       if (contest_defs[i].multi1!=NULL) {
 	init_multi(contest_defs[i].multi1,contest_defs[i].multi1_start_band,contest_defs[i].multi1_stop_band);
       }
@@ -635,6 +674,7 @@ void set_contest_id() {
       apply_contest_runtime_preset(plogw->contest_name + 2);
       note_contest_selection(plogw->contest_id, plogw->contest_name + 2);
       upd_display_info_contest_settings(so2r.radio_selected());
+      show_contest_change_message();
       if (!suppress_contest_history) request_makedupe_rebuild();
       return;
     }
@@ -735,7 +775,7 @@ void contest_stats_begin_rebuild() {
 }
 
 void contest_stats_record_rebuild(uint8_t contest_id, unsigned char bandmode,
-                                  const char *recv_exch) {
+                                  const char *recv_exch, const char *hiscall) {
   const uint8_t active_id = current_contest_dupe_id_impl();
   const bool is_active = contest_id == active_id;
   const bool is_previous = previous_contest_valid &&
@@ -751,10 +791,15 @@ void contest_stats_record_rebuild(uint8_t contest_id, unsigned char bandmode,
   contest_stats[slot].score_data.worked[
       modetype == LOG_MODETYPE_CW ? 0 : 1][bandid - 1]++;
 
+  if (ja0_contest(contest_id) && !ja0_band_ok(contest_id, bandid)) return;
+  if (ja0_contest(contest_id) && ja0_in_area(hiscall))
+    contest_stats[slot].score_data.ja0_bonus[bandid - 1] += 2;
   int multi = -1;
   char tmp[LEN_EXCH + 1];
   strlcpy(tmp, recv_exch ? recv_exch : "", sizeof(tmp));
-  if (is_active)
+  if (ja0_contest(contest_id))
+    multi = ja0_multi_index(plogw->my_callsign+2,hiscall);
+  else if (is_active)
     multi = multi_check(tmp, bandid);
   else if (is_previous)
     multi = previous_contest_multi_check(tmp, bandid);
@@ -777,6 +822,20 @@ void contest_stats_finish_rebuild(bool valid) {
   for (int i = 0; i < 2; ++i)
     if (contest_stats[i].valid) contest_stats[i].rebuilt = true;
   contest_stats_restore_current();
+  // Compact post-rebuild baseline, useful for comparing with JA9MULTI LIVE.
+  if (strcmp(plogw->contest_name + 2, "JA9HFInt") == 0) {
+    int qsos = 0, multipliers = 0, bitmap_count = 0;
+    for (int band = 0; band < N_BAND; ++band) {
+      qsos += score.worked[0][band] + score.worked[1][band];
+      multipliers += score.nmulti[band];
+      for (int multi = 0; multi < multi_list.n_multi[band]; ++multi)
+        if (multi_worked_get(&multi_list, band, multi)) ++bitmap_count;
+    }
+    console->printf("JA9MULTI REBUILD valid=1 contest=%d type=%d "
+                    "qso=%d nmulti=%d bits=%d\n",
+                    plogw->contest_id, plogw->multi_type,
+                    qsos, multipliers, bitmap_count);
+  }
 }
 
 void contest_stats_capture_current() {
@@ -875,10 +934,6 @@ bool alternate_contest() {
   }
   save_contest_history();
 
-  snprintf(dp->lcdbuf, sizeof(dp->lcdbuf),
-           "Contest switched\n%s", active_contest.name);
-  upd_display_info_flash(dp->lcdbuf);
-  info_disp.timer = 2000;
   plogw->ostream->printf("Contest alternate: %s\n", active_contest.name);
   return true;
 }

@@ -35,6 +35,10 @@ int ui_send_cq(struct radio *radio);
 int ui_send_mycall(struct radio *radio);
 int ui_send_exch(struct radio *radio);
 void send_single_char_radio(struct radio *radio,char c);
+void mouse_input_init();
+void mouse_input_push(uint8_t source, uint16_t seq, uint32_t ms, uint8_t buttons, int dx, int dy);
+void mouse_input_poll();
+void mouse_input_command(const char *cmd, Stream *out);
 void on_key_down(MODIFIERKEYS modkey, uint8_t key, uint8_t c);
 //void function_keys(uint8_t key, MODIFIERKEYS modkey, uint8_t c) ;
 

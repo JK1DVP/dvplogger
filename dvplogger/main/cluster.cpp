@@ -31,6 +31,7 @@
 #include "display.h"
 #include "log.h"
 #include "dupechk.h"
+#include "callhist.h"
 #include "multi.h"
 #include "multi_process.h"
 #include "tcp_server.h"
@@ -44,6 +45,96 @@
 
 char cluster_server[40] = "arc.jg1vgx.net";
 int cluster_port = 7000;
+// 0=accept all, bit 0=JA only, bit 1=CALLHIST only, bit 2=allow /suffix.
+// A single persisted integer and no additional heap buffers.
+int cluster_spot_filter_flags = 4;
+
+// Diagnostic counters are updated only by the cluster worker task.
+// No heap allocation, per-spot printing, or web response changes.
+static volatile uint32_t spot_filter_received = 0;
+static volatile uint32_t spot_filter_passed = 0;
+static volatile uint32_t spot_filter_reject_format = 0;
+static volatile uint32_t spot_filter_reject_ja = 0;
+static volatile uint32_t spot_filter_reject_callhist = 0;
+static volatile uint32_t spot_filter_reject_portable = 0;
+
+void cluster_spot_filter_status(Stream *out, bool reset) {
+  if (!out) return;
+  if (reset) {
+    spot_filter_received = 0;
+    spot_filter_passed = 0;
+    spot_filter_reject_format = 0;
+    spot_filter_reject_ja = 0;
+    spot_filter_reject_callhist = 0;
+    spot_filter_reject_portable = 0;
+    out->println("SPOTFILTER counters reset");
+    return;
+  }
+  const int flags = cluster_spot_filter_flags;
+  out->printf("SPOTFILTER flags=%d JA=%s CALLHIST=%s portable=%s\n",
+              flags, (flags & 1) ? "ON" : "OFF",
+              (flags & 2) ? "ON" : "OFF", (flags & 4) ? "ON" : "OFF");
+  out->printf("worker received=%lu passed=%lu rejected_format=%lu rejected_JA=%lu rejected_CALLHIST=%lu rejected_portable=%lu\n",
+              (unsigned long)spot_filter_received, (unsigned long)spot_filter_passed,
+              (unsigned long)spot_filter_reject_format, (unsigned long)spot_filter_reject_ja,
+              (unsigned long)spot_filter_reject_callhist, (unsigned long)spot_filter_reject_portable);
+  out->println("Counts are since reset/boot; PASS means admitted to downstream bandmap processing.");
+}
+
+// Fast, allocation-free structural validation.  No repeated detections or
+// lookup/network round trips: accept or reject on the first cluster spot.
+static bool cluster_callsign_shape_valid(const char *call) {
+  if (!call) return false;
+  const size_t n = strlen(call);
+  if (n < 3 || n > 10) return false;
+  for (size_t i = 0; i < n; ++i)
+    if (!isalnum((unsigned char)call[i])) return false;
+
+  // For conventional calls, the LAST prefix digit separates the suffix.
+  // A foreign call may have a digit within its prefix, but not its suffix.
+  int digit = -1;
+  for (size_t i = 0; i < n; ++i)
+    if (isdigit((unsigned char)call[i])) digit = (int)i;
+  if (digit < 1 || digit > 3 || digit + 1 >= (int)n) return false;
+  const size_t suffix_len = n - (size_t)digit - 1;
+  if (suffix_len > 4) return false;
+  for (size_t i = (size_t)digit + 1; i < n; ++i)
+    if (!isalpha((unsigned char)call[i])) return false;
+
+  // Ordinary JA..JS and 7J..7N prefixes have 1-3 suffix letters.
+  // Exception: 8J/8N commemorative stations use a separate allocation.
+  const char a = toupper((unsigned char)call[0]);
+  const char b = toupper((unsigned char)call[1]);
+  const bool ordinary_ja =
+      (a == 'J' && b >= 'A' && b <= 'S') ||
+      (a == '7' && b >= 'J' && b <= 'N');
+  if (ordinary_ja && (digit != 2 || suffix_len > 3)) return false;
+  if (a == '8' && (b == 'J' || b == 'N')) return true;
+  return true;
+}
+
+static bool cluster_filter_spot(const char *station) {
+  const int flags = cluster_spot_filter_flags;
+  if (!station || !*station) { ++spot_filter_reject_format; return false; }
+  char base[LEN_CALLSIGN + 1];
+  if (strlen(station) >= sizeof(base)) { ++spot_filter_reject_format; return false; }
+  const bool portable = normalize_dupe_callsign(station, base, sizeof(base));
+  if (strchr(station, '/') && !portable) { ++spot_filter_reject_format; return false; }
+  if (portable && !(flags & 4)) { ++spot_filter_reject_portable; return false; }
+  if (!cluster_callsign_shape_valid(base)) { ++spot_filter_reject_format; return false; }
+  if (flags & 1) {
+    const unsigned char a = toupper((unsigned char)base[0]);
+    const unsigned char b = toupper((unsigned char)base[1]);
+    if (!((a == 'J' && b >= 'A' && b <= 'S') ||
+          (a == '7' && b >= 'J' && b <= 'N') ||
+          (a == '8' && (b == 'J' || b == 'N')))) { ++spot_filter_reject_ja; return false; }
+  }
+  if (flags & 2) {
+    char exch[LEN_EXCH + 1];
+    if (!callhist_lookup_exact(base, exch, sizeof(exch))) { ++spot_filter_reject_callhist; return false; }
+  }
+  return true;
+}
 struct cluster cluster;
 
 char cluster2_startup_cmd[N_CLUSTER2_STARTUP_CMDS][LEN_CLUSTER_CMD + 3];
@@ -369,6 +460,10 @@ static void cluster_worker_task(void* /*pv*/) {
         if (spot.source >= N_CLUSTER_CONNECTIONS || !spot.freq[0] ||
             !spot.station[0])
           continue;
+
+        ++spot_filter_received;
+        if (!cluster_filter_spot(spot.station)) continue;
+        ++spot_filter_passed;
 
         // Recreate only the fields consumed by get_info_cluster().  Keeping
         // the existing parser here avoids moving DUPE/multi/bandmap work into
@@ -733,7 +828,13 @@ void get_info_cluster(const char *ssrc) {
     entry_allband->flag &= ~BANDMAP_ENTRY_FLAG_WORKED;
   }
   */
-  if (dupe) {
+  if (bandmap_dupe_rebuild_active()) {
+    // The database is incomplete during MAKEDUPE, even on MAIN.
+    // Recheck this refreshed/new spot after the rebuild completes.
+    entry->flag |= BANDMAP_ENTRY_FLAG_DUPE_PENDING;
+    entry->flag |= BANDMAP_ENTRY_FLAG_WORKED;
+    bandmap_dupe_pending_notify();
+  } else if (dupe) {
     // Keep DUPE spots in the database.  The display layer may hide them in
     // the normal list, but an on-frequency lookup still needs this record.
     entry->flag &= ~BANDMAP_ENTRY_FLAG_DUPE_PENDING;

@@ -62,6 +62,7 @@ class U8G2 *u8g2_r;
 #include "bandmap.h"
 #include "dupechk.h"
 #include "contest.h"
+#include "ja0_rules.h"
 #include "ui.h"
 #include "cw_keying.h"
 #include "so2r.h"
@@ -76,6 +77,7 @@ uint8_t *dispbuf_r=nullptr, *dispbuf_l=nullptr;
 enum DisplayRequestType : uint8_t {
   DISPLAY_REQ_UPDATE = 1,
   DISPLAY_REQ_INFO_FLASH,
+  DISPLAY_REQ_INFO_FLASH_TIMED,
   DISPLAY_REQ_CONTEST_SETTINGS,
   DISPLAY_REQ_BANDMAP,
   DISPLAY_REQ_CWBUF,
@@ -86,6 +88,7 @@ enum DisplayRequestType : uint8_t {
 struct DisplayRequest {
   uint8_t type;
   int8_t radio_idx;
+  uint16_t duration_ms;
   char text[192];
 };
 
@@ -160,6 +163,10 @@ void process_display_requests()
     switch (req.type) {
       case DISPLAY_REQ_UPDATE: request_display_update_on_demand(); break;
       case DISPLAY_REQ_INFO_FLASH: upd_display_info_flash(req.text); break;
+      case DISPLAY_REQ_INFO_FLASH_TIMED:
+        upd_display_info_flash(req.text);
+        info_disp.timer = req.duration_ms;
+        break;
       case DISPLAY_REQ_CONTEST_SETTINGS:
         if (req.radio_idx >= 0 && req.radio_idx < 3)
           upd_display_info_contest_settings(&radio_list[req.radio_idx]);
@@ -457,9 +464,25 @@ static void i2c_oled_health_diag(const char *owner, uint32_t elapsed_us, uint32_
   s_oled_last_health_ms = now_ms;
 }
 
+// Diagnostic: pause OLED transfers without stopping other I2C devices.
+// Intentionally not saved in NVS: reboot always restores normal operation.
+static volatile bool s_oled_i2c_pause = false;
+
+void set_oled_i2c_pause(bool paused)
+{
+  s_oled_i2c_pause = paused;
+  if (!paused) s_oled_r_hash_valid = false;
+}
+
+bool get_oled_i2c_pause()
+{
+  return s_oled_i2c_pause;
+}
+
 static void i2c_guarded_send_buffer(U8G2 *display, const char *owner)
 {
   if (display == nullptr) return;
+  if (s_oled_i2c_pause) return;
 
   // The right OLED is often requested repeatedly even though the rendered
   // framebuffer is unchanged.  A full SH1106/SSD1309 transfer costs roughly
@@ -676,6 +699,24 @@ void upd_display_info_flash(const char *s) {
   i2c_guarded_send_buffer(u8g2_l, "oled_l");  // transfer internal memory to the display
   // set timer
   info_disp.timer = 5000;
+}
+
+// Short tuning notices go through the main display task, just like ordinary
+// flash messages.  Expiration returns to the bandmap in upd_display_info().
+void upd_display_info_flash_timed(const char *message, uint16_t duration_ms)
+{
+  if (!message) return;
+  if (!display_is_main_loop()) {
+    if (s_display_queue == nullptr) return;
+    DisplayRequest req{};
+    req.type = DISPLAY_REQ_INFO_FLASH_TIMED;
+    req.duration_ms = duration_ms;
+    strlcpy(req.text, message, sizeof(req.text));
+    if (xQueueSend(s_display_queue, &req, 0) != pdTRUE) ++s_display_dropped;
+    return;
+  }
+  upd_display_info_flash(message);
+  info_disp.timer = duration_ms;
 }
 
 // Show rig-decoded RTTY text on the left OLED.  The USB task may call this
@@ -1434,8 +1475,8 @@ void init_display() {
   //  w = u8g2_r->getStrWidth(lcdbuf);
   dp->wcol = 128;  // the whole line
 
-  char hw_line[8];
-  snprintf(hw_line, sizeof(hw_line), "HW%d", JK1DVPLOG_HWVER);
+  char hw_line[24];
+  snprintf(hw_line, sizeof(hw_line), "HW%d v%s", JK1DVPLOG_HWVER, DVP_RELEASE_VERSION);
 
   u8g2_l->drawStr(0, 0, "DVPlogger");
   u8g2_l->drawStr(0, 13, hw_line);
@@ -1443,8 +1484,8 @@ void init_display() {
   u8g2_l->drawStr(0, 39, __TIME__);
   u8g2_l->drawUTF8(0, 52, "初期化中...");
 
-  console->printf("[BUILD] DVPlogger HW%d built %s %s\n",
-                  JK1DVPLOG_HWVER, __DATE__, __TIME__);
+  console->printf("[BUILD] DVPlogger HW%d built %s %s (v%s)\n",
+                  JK1DVPLOG_HWVER, __DATE__, __TIME__, DVP_RELEASE_VERSION);
   console->println("初期化中...");
 
   i2c_guarded_send_buffer(u8g2_l, "oled_l");  // transfer internal memory to the display
@@ -1661,6 +1702,7 @@ void upd_display_info_contest_settings(struct radio *radio) {
     nq += score.worked[1][i];
     np += score.worked[0][i] * plogw->cw_pts;
     np += score.worked[1][i];
+    if (ja0_contest(plogw->contest_id)) np += score.ja0_bonus[i];
     if (verbose & 1) {
       plogw->ostream->print("Band:");
       plogw->ostream->print(i);
@@ -1673,7 +1715,10 @@ void upd_display_info_contest_settings(struct radio *radio) {
     }
     nm += score.nmulti[i];
   }
-  sprintf(dp->lcdbuf, "QSO:%d MUL:%d", nq, nm);
+  if (ja0_contest(plogw->contest_id))
+    snprintf(dp->lcdbuf,sizeof(dp->lcdbuf),"Q:%d P:%d M:%d",nq,np,nm);
+  else
+    sprintf(dp->lcdbuf, "QSO:%d MUL:%d", nq, nm);
   display_printStr(dp->lcdbuf, 10 + 1);
 
   const char *s;
@@ -1687,10 +1732,15 @@ void upd_display_info_contest_settings(struct radio *radio) {
     s = "No CHECK";
   }
 
-
+  if (ja0_contest(plogw->contest_id)) {
+    const int mi=ja0_multi_index(plogw->my_callsign+2,radio->callsign+2);
+    snprintf(dp->lcdbuf,sizeof(dp->lcdbuf),"JA0 M:%d P:%d",mi,
+             ja0_points(radio->callsign+2));
+    display_printStr(dp->lcdbuf, 10 + 2);
+  } else {
   sprintf(dp->lcdbuf, "mult:%s", s);
   display_printStr(dp->lcdbuf, 10 + 2);
-
+  }
 
   // show multi list below
   if (radio->bandid >= 1) {

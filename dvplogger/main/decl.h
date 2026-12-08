@@ -63,6 +63,7 @@
 #define VERBOSE_USB     8192   // USB host and USB CAT transport diagnostics
 #define VERBOSE_KEYPERF 16384  // detailed keyboard queue/handler timing diagnostics
 #define VERBOSE_OLED    32768  // periodic OLED/I2C health report
+#define VERBOSE_BTKEY   65536  // MAIN received HID event trace; opt-in
 
 #define LOG_MODETYPE_CW 1
 #define LOG_MODETYPE_PH 2
@@ -149,7 +150,7 @@
 #define NMODEID 10
 
 //#define N_CONTEST 25
-#define N_CONTEST 46
+#define N_CONTEST 55
 
 
 
@@ -407,6 +408,16 @@ struct radio {
   uint8_t swr_high_count;
   bool tune_active;
   bool tune_key_asserted;
+  bool tune_key_pending;     // ATU tune contact scheduled 200 ms after TX
+  bool tune_mode_pending;    // temporary SSB -> RTTY mode settling
+  bool tune_ptt_owned;       // PTT started by Alt-T (not existing TX)
+  int tune_cw_port;         // CW port actually keyed by this tuning session (0=none)
+  char tune_saved_opmode[8];
+  bool tune_restore_pending;
+  uint32_t tune_restore_deadline_ms;
+  uint32_t tune_restore_retry_ms;
+  uint32_t tune_key_start_ms;
+  uint32_t tune_mode_ready_ms;
   uint32_t tune_key_release_ms;
   uint32_t tune_stop_ms;
   uint32_t tune_cooldown_until_ms;
@@ -830,6 +841,7 @@ struct callhist {
 struct score {
   int worked[2][N_BAND]; // number of QSOs for the band , 0 LOG_MODETYPE_CW 1 else
   int nmulti[N_BAND]; // number of multi
+  int ja0_bonus[N_BAND]; // ALL JA0: +2 for each 0-area QSO (base point=1)
 };
 
 //#define N_SATELLITES 21

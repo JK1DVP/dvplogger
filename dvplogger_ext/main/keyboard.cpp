@@ -31,6 +31,18 @@
 
 static bool g_ch9350_diag_enabled = false; // default OFF for normal operation
 
+// One monotonically increasing sequence across USB and Bluetooth keyboards.
+// MAIN treats a discontinuity as lost key transitions and releases modifiers.
+static uint8_t g_key_event_seq = 0;
+void keyboard_send_hid_event(uint8_t hid_code, bool on)
+{
+  if (!f_mux_transport) return;
+  unsigned char packet[3] = {hid_code, (unsigned char)(on ? 1 : 0), g_key_event_seq++};
+  mux_transport.send_pkt(MUX_PORT_USB_KEYBOARD1_EXT,
+                         MUX_PORT_USB_KEYBOARD1_MAIN, packet, sizeof(packet));
+}
+
+
 void set_ch9350_diag_enabled(bool enabled)
 {
   g_ch9350_diag_enabled = enabled;
@@ -88,23 +100,18 @@ public:
       // Include a monotonically increasing sequence number so that the main
       // board can detect a lost key transition.  Losing only an Alt/Ctrl/Shift
       // release otherwise leaves that modifier latched until reset.
-      static uint8_t key_event_seq = 0;
-      unsigned char tmp_buf[3];
-      tmp_buf[0] = hid_code;
-      tmp_buf[1] = on;
-      tmp_buf[2] = key_event_seq++;
+      const uint8_t seq = g_key_event_seq;
 #if DVP_CH9350_KEY_DIAG
       if (g_ch9350_diag_enabled && ch9350_diag_key(hid_code)) {
         Serial.printf("CH9350_TX  t=%lu seq=%u hid=0x%02X on=%u\n",
-                      (unsigned long)millis(), (unsigned int)tmp_buf[2],
+                      (unsigned long)millis(), (unsigned int)seq,
                       (unsigned int)hid_code, on ? 1U : 0U);
         ch9350_diag_mux("TX t=%lu seq=%u hid=0x%02X on=%u",
-                         (unsigned long)millis(), (unsigned int)tmp_buf[2],
+                         (unsigned long)millis(), (unsigned int)seq,
                          (unsigned int)hid_code, on ? 1U : 0U);
       }
 #endif
-      mux_transport.send_pkt(MUX_PORT_USB_KEYBOARD1_EXT,
-                             MUX_PORT_USB_KEYBOARD1_MAIN, tmp_buf, 3);
+      keyboard_send_hid_event(hid_code, on);
     } else {
       Serial.print(" : ");
       dump_byte(hid_code);

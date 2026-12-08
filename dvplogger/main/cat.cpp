@@ -524,6 +524,11 @@ void set_ptt_rig(struct radio *radio, int on) {
     }
   }
 
+  // On RX transition release the CW key before removing PTT.
+  if (!on && radio->modetype == LOG_MODETYPE_CW && radio->rig_spec &&
+      radio->rig_spec->cwport >= 1 && radio->rig_spec->cwport <= 4)
+    keying_port_direct(radio->rig_spec->cwport, 0);
+
   // Hardware MIC/PTT always follows the RADIO slot:
   // Radio0 -> PTT1, Radio1 -> PTT2, Radio2 -> PTT3.
   // This is independent of the rig PTT: setting.
@@ -595,22 +600,19 @@ void set_ptt_rig(struct radio *radio, int on) {
   }
   } // PTT:2 CAT/CI-V
 
-  // if CW mode  also key on / off
-  if (radio->modetype == LOG_MODETYPE_CW) {
-    if (on) {
-      // key on
-      //  digitalWrite(LED, 1);
-      keying(1);
-      if (verbose & 1) {
-        plogw->ostream->print("Key On");
-      }
-    } else {
-      // key on
-      // digitalWrite(LED, 0);
-      keying(0);
-      if (verbose & 1) {
-        plogw->ostream->print("Key Off");
-      }
+  // CW PTT keying must use the *specified radio's* CW port.  In SO2R,
+  // keying() follows so2r.radio_tx() (or manual_cw_radio), which need not
+  // be the radio selected for Alt-T.  This also handles T:0 legacy Alt-T.
+  if (radio->modetype == LOG_MODETYPE_CW && radio->rig_spec) {
+    const int cw_port = radio->rig_spec->cwport;
+    if (cw_port >= 1 && cw_port <= 4) {
+      if (on) keying_port_direct(cw_port, 1);
+      if (verbose & 4)
+        console->printf("CW PTT key radio=%d CW:%d state=%d\n",
+                        radio->rig_idx, cw_port, on);
+    } else if (verbose & 4) {
+      console->printf("CW PTT no RF key: radio=%d CW:%d (check rig setting)\n",
+                      radio->rig_idx, cw_port);
     }
   }
 }
@@ -940,80 +942,287 @@ bool radio_tx_meter_active(const struct radio *radio)
   return radio->ptt_stat == 1;
 }
 
+// On Yaesu FSK/RTTY, PTT produces a steady MARK carrier without CW keying.
+// Only temporary manual SSB tuning uses this mode change. CAT mode commands
+// are queued; do not assert PTT until the nominal mode settle interval.
+static bool autotuner_needs_rtty(const struct radio *radio)
+{
+  if (!radio || !radio->rig_spec || radio->ptt != 0) return false;
+  if (strcmp(radio->opmode, "LSB") && strcmp(radio->opmode, "USB")) return false;
+  const int cat = radio->rig_spec->cat_type;
+  return cat == CAT_TYPE_YAESU_NEW || cat == CAT_TYPE_YAESU_OLD;
+}
+
+static void autotuner_tx_start(struct radio *radio, uint32_t now)
+{
+  if (radio->ptt == 0) {
+    // Record the physical CW output before CAT feedback can change modetype.
+    radio->tune_cw_port = (radio->modetype == LOG_MODETYPE_CW &&
+                            radio->rig_spec->cwport >= 1 &&
+                            radio->rig_spec->cwport <= 4)
+                               ? radio->rig_spec->cwport : 0;
+    radio->tune_ptt_owned = true;
+    radio->ptt = 1;
+    set_ptt_rig(radio, 1);
+  }
+  // T:1..4 simulates pressing the ATU's TUNE button, *after* RF TX begins.
+  // The contact is asserted by autotuner_service, never in the TX callback.
+  if (radio->rig_spec->tuner_port >= 1 && radio->rig_spec->tuner_port <= 4) {
+    radio->tune_key_pending = true;
+    radio->tune_key_start_ms = now + 200U;
+  }
+}
+
+// Messages are intentionally brief: normal bandmap operation resumes after
+// the timed flash. This reports *software* state, not a confirmation that an
+// external ATU has physically completed tuning.
+static void autotuner_notice(const struct radio *radio, const char *status,
+                             int duration_ms)
+{
+  if (!radio || !status) return;
+  char message[96];
+  snprintf(message, sizeof(message), "TUNE %s\nRadio %d  SWR %.2f",
+           status, radio->rig_idx,
+           radio->swr_x100 > 0 ? radio->swr_x100 / 100.0 : 0.0);
+  upd_display_info_flash_timed(message, (uint16_t)duration_ms);
+}
+
 static void autotuner_start(struct radio *radio, bool alt_t)
 {
-  if (!radio || !radio->rig_spec || radio->rig_spec->tuner_port == 0) return;
+  if (!radio || !radio->rig_spec || radio->tune_active) return;
+  const int tuner_port = radio->rig_spec->tuner_port;
+  if (tuner_port == 0 && !alt_t) return;
   const uint32_t now = millis();
   radio->tune_active = true;
   radio->tune_stop_ms = now + 10000U;
   radio->tune_cooldown_until_ms = now + 30000U;
   radio->swr_high_count = 0;
-  radio->swr_x100 = 0; // do not finish from a stale pre-tune reading
-  if (alt_t && radio->rig_spec->tuner_port != 5 && radio->ptt == 0) {
+  radio->swr_x100 = 0;
+  radio->tune_key_asserted = false;
+  radio->tune_key_pending = false;
+  radio->tune_mode_pending = false;
+  radio->tune_ptt_owned = false;
+  radio->tune_cw_port = 0;
+  radio->tune_saved_opmode[0] = '\0';
+  radio->tune_restore_pending = false;
+  autotuner_notice(radio, tuner_port == 5 ? "ATU CMD" : "START", 1500);
+
+  if (alt_t && tuner_port != 5 && radio->ptt == 0) {
     if (radio->power > 0) radio->power_bak = radio->power;
     set_power(radio, 8);
-    radio->ptt = 1;
-    set_ptt_rig(radio, 1);
+    if (autotuner_needs_rtty(radio)) {
+      strlcpy(radio->tune_saved_opmode, radio->opmode,
+              sizeof(radio->tune_saved_opmode));
+      request_mode_change_radio("RTTY", radio->filt, radio);
+      radio->tune_mode_pending = true;
+      radio->tune_mode_ready_ms = now + 350U;
+    } else {
+      autotuner_tx_start(radio, now);
+    }
+  } else if (tuner_port >= 1 && tuner_port <= 4) {
+    // Automatic SWR trigger: transmission already exists. Still allow
+    // 200 ms before pressing the ATU button.
+    radio->tune_key_pending = true;
+    radio->tune_key_start_ms = now + 200U;
   }
-  if (radio->rig_spec->tuner_port == 5) {
+
+  if (tuner_port == 5) {
     switch (radio->rig_spec->cat_type) {
     case CAT_TYPE_QMX: send_cat_cmd(radio, "MD8;"); break;
     case CAT_TYPE_KENWOOD: send_cat_cmd(radio, "AC111;"); break;
     case CAT_TYPE_YAESU_NEW:
-    case CAT_TYPE_YAESU_OLD: send_cat_cmd(radio, "AC002;"); break;
+    case CAT_TYPE_YAESU_OLD:
+      // FTX-1: confirmed on hardware that AC103 starts ATU tuning.
+      // AC003 is rejected with ?; on this radio. Keep other Yaesu unchanged.
+      if (radio->rig_spec->rig_type == RIG_TYPE_YAESU_FTX1) {
+        if (verbose & 4) console->println("ALT-T FTX-1 internal ATU: AC103;");
+        send_cat_cmd(radio, "AC103;");
+      } else {
+        send_cat_cmd(radio, "AC002;");
+      }
+      break;
     default:
       send_head_civ(radio); add_civ_buf((byte)0x1c); add_civ_buf((byte)0x01);
       add_civ_buf((byte)0x02); send_tail_civ(radio); break;
     }
-  } else {
-    keying_port_direct(radio->rig_spec->tuner_port, 1);
-    radio->tune_key_asserted = true;
-    radio->tune_key_release_ms = now + radio->rig_spec->tuner_hold_ms;
   }
 }
 
-static void autotuner_stop(struct radio *radio)
+static void autotuner_stop(struct radio *radio, const char *reason)
 {
   if (!radio || !radio->tune_active) return;
+  if (verbose & 4)
+    console->printf("ALT-T STOP radio=%d CWport=%d Tport=%d owned=%d mode=%d\n",
+                    radio->rig_idx, radio->tune_cw_port,
+                    radio->rig_spec->tuner_port, radio->tune_ptt_owned,
+                    radio->modetype);
+  radio->tune_mode_pending = false;
+  radio->tune_key_pending = false;
   if (radio->tune_key_asserted) {
     keying_port_direct(radio->rig_spec->tuner_port, 0);
     radio->tune_key_asserted = false;
   }
   if (radio->rig_spec->tuner_port == 5 &&
       radio->rig_spec->cat_type == CAT_TYPE_QMX) send_cat_cmd(radio, "MD0;");
-  if (radio->ptt) {
-    radio->ptt = 0; set_ptt_rig(radio, 0);
+  if (radio->tune_ptt_owned) {
+    // Fail-safe: unkey the *recorded* CW port regardless of current mode.
+    // set_ptt_rig() alone is insufficient if CAT updated modetype.
+    if (radio->tune_cw_port >= 1 && radio->tune_cw_port <= 4) {
+      keying_port_direct(radio->tune_cw_port, 0);
+      if (verbose & 4)
+        console->printf("ALT-T CW KEY OFF radio=%d port=%d\n",
+                        radio->rig_idx, radio->tune_cw_port);
+    }
+    radio->ptt = 0;
+    set_ptt_rig(radio, 0);
+    radio->tune_ptt_owned = false;
     if (radio->power_bak > 0) set_power(radio, radio->power_bak);
+  } else if (radio->tune_saved_opmode[0] && radio->power_bak > 0) {
+    set_power(radio, radio->power_bak);
   }
+  if (radio->tune_saved_opmode[0]) {
+    // Use the normal confirmed-mode transaction, not an untracked CAT
+    // command: the poller may still have an RTTY report in flight.
+    radio->tune_restore_pending = true;
+    radio->tune_restore_deadline_ms = millis() + 6000U;
+    radio->tune_restore_retry_ms = millis() + 1200U;
+    request_mode_change_radio(radio->tune_saved_opmode, radio->filt, radio);
+    if (verbose & 4)
+      console->printf("ALT-T RESTORE request radio=%d mode=%s\n",
+                      radio->rig_idx, radio->tune_saved_opmode);
+  }
+  radio->tune_cw_port = 0;
   radio->tune_active = false;
+  autotuner_notice(radio, reason, 2000);
 }
 
 void autotuner_toggle(struct radio *radio)
 {
-  if (!radio || !radio->rig_spec || radio->rig_spec->tuner_port == 0) {
-    if (!radio) return;
+  if (!radio || !radio->rig_spec) return;
+  // Manual Alt-T is an unconditional stop command when ANY radio is tuning.
+  // Do this before restore-pending, SWR, cooldown, or the currently selected
+  // radio can interfere.  In SO2R the selected radio may have changed.
+  if (verbose & 4)
+    console->printf("ALT-T KEY selected=%d active=%d owned=%d mode=%d swr=%d limit=%d\n",
+                    radio->rig_idx, radio->tune_active, radio->tune_ptt_owned,
+                    radio->modetype, radio->swr_x100,
+                    radio->rig_spec->swr_limit_x100);
+  for (int i = 0; i < N_RADIO; ++i) {
+    struct radio *tuning = &radio_list[i];
+    if (tuning->tune_active) {
+      if (verbose & 4)
+        console->printf("ALT-T MANUAL STOP radio=%d selected=%d\n",
+                        tuning->rig_idx, radio->rig_idx);
+      autotuner_stop(tuning, "MANUAL STOP");
+      return;
+    }
+  }
+  if (radio->tune_restore_pending) {
+    if (verbose & 4) console->println("ALT-T: mode restore still pending");
+    return;
+  }
+  // T:0 still supports the original Alt-T toggle in other modes. In SSB,
+  // a timed RTTY carrier tune provides RF instead of unmodulated SSB PTT.
+  if (radio->rig_spec->tuner_port == 0 && !autotuner_needs_rtty(radio)) {
     if (radio->ptt == 0) {
       if (radio->power > 0) radio->power_bak = radio->power;
       set_power(radio, 8);
     }
-    radio->ptt = 1 - radio->ptt; set_ptt_rig(radio, radio->ptt);
-    if (radio->ptt == 0 && radio->power_bak > 0) set_power(radio, radio->power_bak);
+    radio->ptt = 1 - radio->ptt;
+    set_ptt_rig(radio, radio->ptt);
+    if (radio->ptt == 0 && radio->power_bak > 0)
+      set_power(radio, radio->power_bak);
     return;
   }
-  if (radio->tune_active) autotuner_stop(radio); else autotuner_start(radio, true);
+  autotuner_start(radio, true);
 }
 
 void autotuner_service(struct radio *radio)
 {
   if (!radio || !radio->rig_spec) return;
   const uint32_t now = millis();
-  if (radio->tune_key_asserted && (int32_t)(now - radio->tune_key_release_ms) >= 0) {
+  // Confirm that the operating mode really returned to its pre-tune value.
+  // Retry the request if an in-flight RTTY reply or delayed CAT write wins.
+  if (radio->tune_restore_pending) {
+    if (!strcmp(radio->opmode, radio->tune_saved_opmode) &&
+        !radio->f_modechange_pending) {
+      if (verbose & 4)
+        console->printf("ALT-T RESTORE OK radio=%d mode=%s\n",
+                        radio->rig_idx, radio->tune_saved_opmode);
+      radio->tune_restore_pending = false;
+      radio->tune_saved_opmode[0] = '\0';
+    } else if ((int32_t)(now - radio->tune_restore_deadline_ms) >= 0) {
+      console->printf("ALT-T RESTORE FAILED radio=%d actual=%s wanted=%s\n",
+                      radio->rig_idx, radio->opmode, radio->tune_saved_opmode);
+      radio->tune_restore_pending = false;
+      radio->tune_saved_opmode[0] = '\0';
+    } else if ((int32_t)(now - radio->tune_restore_retry_ms) >= 0) {
+      radio->tune_restore_retry_ms = now + 1200U;
+      request_mode_change_radio(radio->tune_saved_opmode, radio->filt, radio);
+      if (verbose & 4)
+        console->printf("ALT-T RESTORE retry radio=%d actual=%s wanted=%s\n",
+                        radio->rig_idx, radio->opmode, radio->tune_saved_opmode);
+    }
+  }
+  if (radio->tune_active && radio->tune_mode_pending &&
+      (int32_t)(now - radio->tune_mode_ready_ms) >= 0) {
+    radio->tune_mode_pending = false;
+    autotuner_tx_start(radio, now);
+  }
+  if (radio->tune_active && radio->tune_key_pending &&
+      (int32_t)(now - radio->tune_key_start_ms) >= 0) {
+    radio->tune_key_pending = false;
+    const int port = radio->rig_spec->tuner_port;
+    if (port >= 1 && port <= 4 &&
+        radio->modetype == LOG_MODETYPE_CW &&
+        port == radio->rig_spec->cwport) {
+      console->printf("ALT-T WARNING radio=%d CW:%d overlaps T:%d; ATU pulse skipped\n",
+                      radio->rig_idx, radio->rig_spec->cwport, port);
+    } else if (port >= 1 && port <= 4) {
+      keying_port_direct(port, 1);
+      radio->tune_key_asserted = true;
+      radio->tune_key_release_ms = now + radio->rig_spec->tuner_hold_ms;
+    }
+  }
+  if (radio->tune_key_asserted &&
+      (int32_t)(now - radio->tune_key_release_ms) >= 0) {
     keying_port_direct(radio->rig_spec->tuner_port, 0);
     radio->tune_key_asserted = false;
   }
-  if (radio->tune_active && ((int32_t)(now - radio->tune_stop_ms) >= 0 ||
-      (radio->rig_spec->swr_limit_x100 > 0 && radio->swr_x100 > 0 &&
-       radio->swr_x100 <= radio->rig_spec->swr_limit_x100))) autotuner_stop(radio);
+  // Don't accept a stale/early SWR 'success' before the ATU-button pulse.
+  const bool atu_pulse_done = !radio->tune_key_pending &&
+                              !radio->tune_key_asserted &&
+                              !radio->tune_mode_pending;
+  // Diagnose why a measured low SWR does not end Alt-T.  Keep the
+  // diagnostic rate bounded even when autotuner_service() runs rapidly.
+  if (radio->tune_active && (verbose & 4)) {
+    static uint32_t last_diag_ms[N_RADIO] = {};
+    const int idx = radio->rig_idx;
+    if (idx >= 0 && idx < N_RADIO &&
+        (last_diag_ms[idx] == 0 || (uint32_t)(now - last_diag_ms[idx]) >= 500U)) {
+      last_diag_ms[idx] = now;
+      console->printf(
+          "ALT-T SWR rig=%d swr=%d limit=%d pulse_done=%d "
+          "key_pending=%d key_on=%d mode_pending=%d updated=%lu "
+          "ptt=%d tx=%d remain_ms=%ld\n",
+          idx, radio->swr_x100, radio->rig_spec->swr_limit_x100,
+          atu_pulse_done ? 1 : 0, radio->tune_key_pending ? 1 : 0,
+          radio->tune_key_asserted ? 1 : 0,
+          radio->tune_mode_pending ? 1 : 0,
+          (unsigned long)radio->swr_updated_ms,
+          radio->ptt, radio->ptt_stat,
+          (long)(int32_t)(radio->tune_stop_ms - now));
+    }
+  }
+  if (radio->tune_active) {
+    const bool timed_out = (int32_t)(now - radio->tune_stop_ms) >= 0;
+    const bool swr_ok = atu_pulse_done &&
+        radio->rig_spec->swr_limit_x100 > 0 &&
+        radio->swr_x100 > 0 &&
+        radio->swr_x100 <= radio->rig_spec->swr_limit_x100;
+    if (swr_ok || timed_out)
+      autotuner_stop(radio, swr_ok ? "SWR OK" : "TIMEOUT");
+  }
   if (!radio->tune_active && radio->swr_updated_ms != radio->swr_evaluated_ms &&
       radio->rig_spec->tuner_port &&
       radio->rig_spec->swr_limit_x100 > 0 && radio->ptt_stat &&
@@ -1021,7 +1230,8 @@ void autotuner_service(struct radio *radio)
       (int32_t)(now - radio->tune_cooldown_until_ms) >= 0) {
     radio->swr_evaluated_ms = radio->swr_updated_ms;
     if (++radio->swr_high_count >= 2) autotuner_start(radio, false);
-  } else if (!radio->ptt_stat || radio->swr_x100 <= radio->rig_spec->swr_limit_x100) {
+  } else if (!radio->ptt_stat ||
+             radio->swr_x100 <= radio->rig_spec->swr_limit_x100) {
     radio->swr_high_count = 0;
   }
 }
@@ -3722,6 +3932,10 @@ void get_cat(struct radio *radio) {
       if (raw <= 255) {
         radio->swr_x100 = swr_from_yaesu_meter(raw);
         radio->swr_updated_ms = millis();
+        if (radio->tune_active && (verbose & 4))
+          console->printf("ALT-T RM6 rig=%d raw=%d swr=%d limit=%d\n",
+                          radio->rig_idx, raw, radio->swr_x100,
+                          radio->rig_spec->swr_limit_x100);
         // Keep this visible without VERBOSE_CAT while the conversion is
         // being checked against the transceiver's front-panel meter.
         if (plogw->ostream)
@@ -4788,7 +5002,10 @@ void print_cat(struct radio *radio) {
     if (cat_rx_monitor == 2 && !cat_ai_observation_frame(radio)) return;
   }
   if (!plogw->f_console_emu) {  
-    plogw->ostream->print("print_cat():");
+    plogw->ostream->printf("CAT RX rig=%d port=%d ms=%lu: ",
+                            radio->rig_idx,
+                            radio->rig_spec ? radio->rig_spec->civport_num : -99,
+                            (unsigned long)millis());
 
     for (int i = 0; i < radio->cmd_ptr; i++) {
       plogw->ostream->print(radio->cmdbuf[i]);
@@ -6827,6 +7044,16 @@ void init_radio(struct radio *radio, const char *rig_name) {
   radio->swr_high_count = 0;
   radio->tune_active = false;
   radio->tune_key_asserted = false;
+  radio->tune_key_pending = false;
+  radio->tune_mode_pending = false;
+  radio->tune_ptt_owned = false;
+  radio->tune_cw_port = 0;
+  radio->tune_saved_opmode[0] = '\0';
+  radio->tune_restore_pending = false;
+  radio->tune_restore_deadline_ms = 0;
+  radio->tune_restore_retry_ms = 0;
+  radio->tune_key_start_ms = 0;
+  radio->tune_mode_ready_ms = 0;
   radio->tune_key_release_ms = 0;
   radio->tune_stop_ms = 0;
   radio->tune_cooldown_until_ms = 0;

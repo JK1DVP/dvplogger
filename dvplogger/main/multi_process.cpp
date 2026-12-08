@@ -24,6 +24,7 @@
 #include "variables.h"
 #include "multi.h"
 #include "multi_process.h"
+#include "ja0_rules.h"
 #include "display.h"
 #include "log.h"
 #include "so2r.h"
@@ -214,12 +215,8 @@ void init_multi(const struct multi_item *multi, int start_band, int stop_band) {
 }
 
 void clear_multi_worked() {
-  // clear worked list
-  for (int iband = 0; iband < N_BAND; iband++) {  
-    for (int i = 0; i < multi_list.n_multi[iband-1]; i++) {
-      multi_worked_set(&multi_list, iband-1, i, false);
-    }
-  }
+  // Clear the complete bitmap, including index-only ALL JA0 multipliers.
+  memset(multi_list.multi_worked_bits, 0, sizeof(multi_list.multi_worked_bits));
 }
 
 int multi_check(char *s,int bandid) {   // s: exch (such as in plogw->recv_exch +2)
@@ -252,6 +249,30 @@ int check_kennai(char *s,int len) // if *s shows kennai stations in the current 
       return 0;
 
     }
+}
+
+// Lists of prefecture numbers used by regional contests.
+struct area_ken_definition {
+  uint8_t id;
+  uint8_t ken[8];
+  uint8_t count;
+};
+static const area_ken_definition area_ken_numbers[] = {
+  {AREA_JA9, {28, 29, 30}, 3}, // Toyama, Fukui, Ishikawa
+  {AREA_KYUSHU, {40, 41, 42, 43, 44, 45, 46, 47}, 8}
+};
+
+static bool area_has_prefecture(const char *s, int area_id) {
+  if (!s || !isdigit((unsigned char)s[0]) ||
+      !isdigit((unsigned char)s[1])) return false;
+  int ken = (s[0] - '0') * 10 + (s[1] - '0');
+  for (const auto &area : area_ken_numbers) {
+    if (area.id != area_id) continue;
+    for (int i = 0; i < area.count; ++i)
+      if (area.ken[i] == ken) return true;
+    return false;
+  }
+  return false;
 }
 
 int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in plogw->recv_exch +2)
@@ -325,6 +346,30 @@ int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in
       }
     }
     break;
+  case MULTI_TYPE_AREA_INT:
+  case MULTI_TYPE_AREA_OUT: {
+    const int area_id = (plogw->multi_type >> 8) & 0xff;
+    const bool in_area = len >= 4 && area_has_prefecture(s, area_id);
+    // A bare area-prefecture code is not a valid JCC/JCG exchange.
+    if (len == 2 && area_has_prefecture(s, area_id)) return -1;
+    if (in_area) {
+      idx_multi_end = MULTI_ACAG_ALLJA_OFS;
+    } else if ((plogw->multi_type & 0xff) == MULTI_TYPE_AREA_INT) {
+      idx_multi_start = MULTI_ACAG_ALLJA_OFS;
+    } else {
+      return -1;
+    }
+    break;
+  }
+  case MULTI_TYPE_OSAKA_INT:
+    // Only Osaka (25...) exchanges may have a trailing Y or X.
+    // Keep the suffix in the logged exchange; remove it only for lookup.
+    if (len > 1 && (s[len - 1] == 'Y' || s[len - 1] == 'y' ||
+                    s[len - 1] == 'X' || s[len - 1] == 'x')) {
+      if (!check_kennai(s, len - 1)) return -1;
+      --len;
+    }
+    __attribute__((fallthrough));
   case MULTI_TYPE_KENNAI:
     // ken number contests
     if (check_kennai(s,len)) {
@@ -343,6 +388,15 @@ int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in
       }
     }
     __attribute__((fallthrough)); // validate the remaining exchange as KENGAI
+  case MULTI_TYPE_OSAKA_OUT:
+    if ((plogw->multi_type & 0xff) == MULTI_TYPE_OSAKA_OUT &&
+        len > 1 && (s[len - 1] == 'Y' || s[len - 1] == 'y' ||
+                    s[len - 1] == 'X' || s[len - 1] == 'x')) {
+      // Only Osaka exchanges may have this suffix.
+      if (!check_kennai(s, len - 1)) return -1;
+      --len;
+    }
+    __attribute__((fallthrough));
   case MULTI_TYPE_KENGAI:
     // ken number contests
     if (check_kennai(s,len)) {
@@ -379,9 +433,22 @@ int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in
     len--;
     break;
 
-  case MULTI_TYPE_KCWA: // only check head two character
-    len=2;
+  case MULTI_TYPE_KCWA: { // KCJ prefecture/subprefecture + serial (001...)
+    // Accept e.g. FI001, KT123, and longer serials after 999.
+    // A bare two-letter multiplier must not count as a valid exchange.
+    if (len < 5 || !isalpha((unsigned char)s[0]) ||
+        !isalpha((unsigned char)s[1])) return -1;
+    for (int i = 2; i < len; ++i) {
+      if (!isdigit((unsigned char)s[i])) return -1;
+    }
+    bool has_nonzero_digit = false;
+    for (int i = 2; i < len; ++i) {
+      if (s[i] != '0') { has_nonzero_digit = true; break; }
+    }
+    if (!has_nonzero_digit) return -1;
+    len = 2;
     break;
+  }
   case MULTI_TYPE_NOCHK_LASTCHR: // ignore last character (JA8 contest) no check for the last character
     len--;
     break;
@@ -580,6 +647,16 @@ int multi_check_old() {
 void entry_multiplier(struct radio *radio) {
   //  struct radio *radio;
   //  radio = so2r.radio_selected();
+  if (ja0_contest(plogw->contest_id)) {
+    if (!ja0_band_ok(plogw->contest_id, radio->bandid)) return;
+    int multi = ja0_multi_index(plogw->my_callsign+2,radio->callsign+2);
+    if (multi >= 0 && multi < N_MULTI) {
+      if (!multi_worked_get(&multi_list,radio->bandid-1,multi))
+        score.nmulti[radio->bandid-1]++;
+      multi_worked_set(&multi_list,radio->bandid-1,multi,true);
+    }
+    return;
+  }
   if (multi_list.multi[radio->bandid-1] == NULL) return;
   if (radio->multi < 0) return;
   if (radio->multi >= multi_list.n_multi[radio->bandid-1]) {

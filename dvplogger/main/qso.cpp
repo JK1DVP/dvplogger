@@ -28,6 +28,7 @@
 #include "variables.h"
 #include "dupechk.h"
 #include "contest.h"
+#include "ja0_rules.h"
 #include "user_contest_md.h"
 #include "callhist.h"
 #include "qso.h"
@@ -790,7 +791,7 @@ void makedupe_qso_entry(const union qso_union_tag *record) {
                              bandmode, record_contest_id);
       contest_stats_record_rebuild(record_contest_id,
                                    (unsigned char)bandmode,
-                                   record->entry.rcvexch);
+                                   record->entry.rcvexch, record->entry.hiscall);
       accepted_qso = (record_contest_id == active_dupe_id);
     } else {
       makedupe_main_overflow_count++;
@@ -4173,7 +4174,8 @@ void make_zlogqsodata(char *buf)
   strcat(buf,"~"); // 13 multi2 ?
   sprintf(buf1,"%d",0);strcat(buf,buf1);strcat(buf,"~"); // 14 new multi flag1 ?  
   sprintf(buf1,"%d",0);strcat(buf,buf1);strcat(buf,"~"); // 15 new multi flag2 ?
-  tmp=  (radio->modetype == LOG_MODETYPE_CW) ? plogw->cw_pts : 1;
+  tmp= ja0_contest(plogw->contest_id) ? ja0_points(radio->callsign+2)
+       : ((radio->modetype == LOG_MODETYPE_CW) ? plogw->cw_pts : 1);
   sprintf(buf1,"%d",tmp);strcat(buf,buf1);strcat(buf,"~"); // 16 points
   strcat(buf,plogw->my_name+2); strcat(buf,"~"); // 17 op name
   strcat(buf,radio->remarks+2); strcat(buf,"~"); // 18 memo

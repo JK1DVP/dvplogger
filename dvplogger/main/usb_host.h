@@ -99,6 +99,15 @@ class KbdRptParser : public KeyboardReportParser {
   uint32_t key_queue_drop_last_report_ms = 0;
   bool caps_shift_2_down = false;
   bool ext_caps_shift_2_down = false;
+  // Held-key repeat is intentionally local to each keyboard parser.
+  uint8_t repeat_key_ = 0;
+  uint8_t repeat_mod_ = 0;
+  uint32_t repeat_next_ms_ = 0;
+  static bool repeat_eligible(uint8_t mod, uint8_t key);
+  void process_key_repeat();
+  void repeat_key_down(uint8_t mod, uint8_t key);
+  void repeat_key_up(uint8_t key);
+  void repeat_modifier_change(uint8_t after);
   
   public:
   void process_keyrpt_queue(const char *profile_name = NULL) ;  
@@ -182,6 +191,8 @@ bool CP2105flowStatus(uint8_t port, Stream *out = nullptr);
 bool CP2105setManualFlow(uint8_t port, Stream *out = nullptr);
 void CP2105toggleDebug();
 bool CP2105sendRaw(uint8_t port, const char *text);
+void USBMouseRawSet(bool enable, Print *out);
+void USBMouseRawStatus(Print *out);
 void init_usb();
 void loop_usb();
 void usb_send_civ_buf() ;

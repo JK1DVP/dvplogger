@@ -50,7 +50,7 @@ void contest_stats_record_secondary(uint8_t contest_id, int modetype, int bandid
                                     int multi, bool is_dupe);
 void contest_stats_begin_rebuild();
 void contest_stats_record_rebuild(uint8_t contest_id, unsigned char bandmode,
-                                  const char *recv_exch);
+                                  const char *recv_exch, const char *hiscall);
 void contest_stats_finish_rebuild(bool valid);
 int contest_definition_count();
 int contest_definition_id(int index);

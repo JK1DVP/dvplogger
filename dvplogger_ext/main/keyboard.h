@@ -22,6 +22,8 @@
 #define FILE_KEYBOARD_H
 void init_keyboard();
 void loop_keyboard();
+// Shared MUX keyboard-event sender (USB and Bluetooth use the same sequence).
+void keyboard_send_hid_event(uint8_t hid_code, bool on);
 void set_ch9350_diag_enabled(bool enabled);
 bool ch9350_diag_enabled();
 #endif

@@ -29,6 +29,7 @@ SRCS "callhist_fd.cpp"
 SRCS "multi_acag.cpp"
 SRCS "multi_arrl.cpp"
 SRCS "main.cpp"
+SRCS "ble_control.cpp"
 SRCS "cardkey.cpp"
 SRCS "multi.cpp"
 SRCS "cmd_interp.cpp"
@@ -100,3 +101,7 @@ target_compile_definitions(
         USE_SD
         JK1DVPLOG_HWVER=${JK1DVPLOG_HWVER}
 )
+
+# Use the same version as the ESP-IDF application descriptor.
+idf_build_get_property(DVP_RELEASE_VERSION PROJECT_VER)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE DVP_RELEASE_VERSION="${DVP_RELEASE_VERSION}")

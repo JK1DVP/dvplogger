@@ -156,6 +156,8 @@ build_set()
         "${dest_dir}/partition-table.bin"
     
     echo
+    generate_crc32_manifest "${dest_dir}"
+
     echo "HW${hwver} / ${model_dir} completed."
 }
 

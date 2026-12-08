@@ -91,7 +91,15 @@ private:
   volatile int repeat_timer_;   // control variables for repeating functions 
   int repeat_timer_set_;
   int msg_key_;        // key number for the message
-  int repeat_cq_radio_; // memorize radio to perform repeat cq 
+  int repeat_cq_radio_; // memorize radio to perform repeat cq
+  // Dueling CQ: schedule the next CQ only after the previous message ends.
+  // This gap allows PTT and the SO2R TX/RX relays to settle.
+  bool altcq_pending_;
+  bool altcq_paused_;
+  uint32_t altcq_due_ms_;
+  int altcq_next_radio_;
+  static constexpr uint32_t ALTCQ_SWITCH_GUARD_MS = 600;
+
 
   int focused_radio_,focused_radio_prev_; // radio index corresponding to input entry window
 
@@ -119,7 +127,7 @@ public:
   
   SO2R() : tx_(0), rx_(0),stereo_(0),sequence_mode_(Manual),sequence_stat_(Default), qso_stat_{SendCQ,SendCQ,SendCQ}, sequence_stat_changed_(0),
 	   msg_tx_radio_(0),f_chgstat_tx_(0),f_chgstat_rx_(0),
-	   repeat_timer_(0),repeat_timer_set_(3000),msg_key_(0),repeat_cq_radio_(-1),focused_radio_(0),focused_radio_prev_(0),
+	   repeat_timer_(0),repeat_timer_set_(3000),msg_key_(0),repeat_cq_radio_(-1),altcq_pending_(false),altcq_paused_(false),altcq_due_ms_(0),altcq_next_radio_(-1),focused_radio_(0),focused_radio_prev_(0),
            tx_return_focus_radio_(0),tx_return_focus_valid_(false),so2r_pair_a_(0),so2r_pair_b_(1),
 	   timeout_monitor(0),queue_monitor_status(0),debug(0),
 	   radio_mode(0)
@@ -526,6 +534,32 @@ public:
       show_status_lcd();      
     }
 
+    // Never launch a second CQ from the same completion callback. Wait for
+    // the already queued TX/RX switching above, then allow the keying/PTT
+    // release and relays a short guard interval.
+    if (altcq_pending_) {
+      if (radio_mode != RADIO_MODE_SO2R || sequence_mode() != SO2R_ALTCQ) {
+        altcq_pending_ = false;
+      } else if ((int32_t)(millis() - altcq_due_ms_) >= 0) {
+        const int next = altcq_next_radio_;
+        altcq_pending_ = false;
+        if (next >= 0 && next < 3 && radio_list[next].enabled &&
+            so2r_pair_contains(next) &&
+            radio_list[next].callsign[2] == '\0' &&
+            radio_list[so2r_pair_radio(next)].callsign[2] == '\0' &&
+            // Avoid automatic TX when another transmission is still active.
+            radio_list[so2r_pair_a_].ptt_stat == 0 &&
+            radio_list[so2r_pair_b_].ptt_stat == 0) {
+          msg_tx_radio(next);
+          if (verbose & 4) console->printf("ALTCQ next CQ radio=%d\n", next);
+          send_cq();
+        } else {
+          if (verbose & 4) console->println("ALTCQ stopped: call/ptt/radio state");
+          altcq_pause();
+        }
+      }
+    }
+
     // if voice / tone key from sub cpu, check queue and print result (in mux handler)
 
     if (timeout_monitor < millis()) {
@@ -799,19 +833,30 @@ public:
         request_restore_focus_after_message(msg_tx_radio());
 	sequence_stat(Default);
 	break;
-      case SO2R_ALTCQ:
-        // ALTCQ intentionally selects the next radio; do not restore the
-        // operator focus saved for the completed transmission.
+      case SO2R_ALTCQ: {
+        // Rotate inside the configured SO2R pair, not hard-coded radios 0/1.
         clear_message_tx_context();
-	if (verbose&4) 	console->println("altcq");
-	// switch to next radio cq 
-	switch (msg_tx_radio()) {
-	case 0: request_set_tx(1); request_set_rx(0); msg_tx_radio(1); break;
-	case 1: request_set_tx(0); request_set_rx(1); msg_tx_radio(0); break;
-	}
-	task();
-	send_cq();
-	break;
+        validate_so2r_pairs();
+        const int completed = msg_tx_radio();
+        const int next = so2r_pair_radio(completed);
+        sequence_stat(Default);
+        if (next < 0 || !radio_list[next].enabled) {
+          if (verbose & 4) console->println("ALTCQ stopped: invalid radio pair");
+          altcq_pause();
+          break;
+        }
+        // Always leave enough time for TX drop and audio relays before
+        // keying the next rig. Do not recurse into task() / send_cq().
+        altcq_next_radio_ = next;
+        altcq_due_ms_ = millis() + ALTCQ_SWITCH_GUARD_MS;
+        altcq_pending_ = true;
+        request_set_tx(next);
+        request_set_rx(completed);
+        if (verbose & 4)
+          console->printf("ALTCQ finish=%d next=%d delay=%lu ms\n",
+                          completed, next, (unsigned long)ALTCQ_SWITCH_GUARD_MS);
+        break;
+      }
       case SO2R_2BSIQ:
         // 2BSIQ also owns the next RX/TX selection explicitly.
         clear_message_tx_context();
@@ -1114,7 +1159,59 @@ public:
     
   }
   
+  // ALTCQ pause persists after Esc or callsign entry, until explicit resume.
+  bool altcq_paused() const { return altcq_paused_; }
+
+  void altcq_pause() {
+    if (sequence_mode_ != SO2R_ALTCQ && !altcq_paused_) return;
+    suspend();
+    sequence_mode(SO2R_CQSandP);
+    altcq_paused_ = true;
+    if (verbose & 4) console->println("ALTCQ PAUSED");
+  }
+
+  // Used for both initial ALTCQ and Ctrl+Enter after a QSO.
+  // Only queue a CQ after validating the configured radio pair and TX state.
+  bool altcq_start(int first) {
+    if (radio_mode != RADIO_MODE_SO2R) return false;
+    validate_so2r_pairs();
+    if (first < 0 || first >= 3 || !so2r_pair_contains(first)) return false;
+    const int partner = so2r_pair_radio(first);
+    if (partner < 0 || partner >= 3 || !radio_list[first].enabled ||
+        !radio_list[partner].enabled ||
+        radio_list[so2r_pair_a_].callsign[2] != '\0' ||
+        radio_list[so2r_pair_b_].callsign[2] != '\0' ||
+        radio_list[so2r_pair_a_].ptt_stat != 0 ||
+        radio_list[so2r_pair_b_].ptt_stat != 0) return false;
+    altcq_pending_ = false;
+    altcq_next_radio_ = -1;
+    repeat_timer_ = 0;
+    sequence_stat(Default);
+    sequence_mode(SO2R_ALTCQ);
+    altcq_paused_ = false;
+    altcq_next_radio_ = first;
+    altcq_due_ms_ = millis() + ALTCQ_SWITCH_GUARD_MS;
+    altcq_pending_ = true;
+    request_set_tx(first);
+    request_set_rx(partner);
+    if (verbose & 4)
+      console->printf("ALTCQ START R%d partner=R%d delay=%lu ms\n",
+                      first, partner,
+                      (unsigned long)ALTCQ_SWITCH_GUARD_MS);
+    return true;
+  }
+
+  void altcq_off() {
+    suspend();
+    if (sequence_mode_ == SO2R_ALTCQ || altcq_paused_)
+      sequence_mode(SO2R_CQSandP);
+    altcq_paused_ = false;
+    if (verbose & 4) console->println("ALTCQ OFF");
+  }
+
   void suspend() { // stop repeating until resumed
+    altcq_pending_ = false;
+    altcq_next_radio_ = -1;
 
     if (verbose&4) 	    console->println("suspend() stop timer and sequence Default");
     repeat_timer_=0;// stop timer 
@@ -1124,6 +1221,10 @@ public:
 
   enum SequenceMode sequence_mode()   {  return sequence_mode_;}
   enum SequenceMode  sequence_mode(enum SequenceMode mode) {
+    if (mode != SO2R_ALTCQ) {
+      altcq_pending_ = false;
+      altcq_next_radio_ = -1;
+    }
     sequence_mode_=mode;
     return sequence_mode_;
   }
