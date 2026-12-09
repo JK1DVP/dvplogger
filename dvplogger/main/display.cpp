@@ -55,6 +55,7 @@ class U8G2 *u8g2_r;
 
 #include "main.h"
 #include "display.h"
+#include "ble_control.h"
 #include "multi_process.h"
 #include "multi.h"
 #include "log.h"
@@ -164,6 +165,7 @@ void process_display_requests()
       case DISPLAY_REQ_UPDATE: request_display_update_on_demand(); break;
       case DISPLAY_REQ_INFO_FLASH: upd_display_info_flash(req.text); break;
       case DISPLAY_REQ_INFO_FLASH_TIMED:
+        if (ble_picker_active()) break;
         upd_display_info_flash(req.text);
         info_disp.timer = req.duration_ms;
         break;
@@ -351,6 +353,7 @@ void process_dupe_aware_display_update()
   // band changes into a single redraw.
   if (s_dupe_display_state == DUPE_DISPLAY_IDLE &&
       s_bandmap_update_pending &&
+      !ble_picker_active() &&
       !plogw->sat &&
       !dupechk_remote_query_pending() &&
       !(info_disp.show_info == INFO_DISP_FLASH && info_disp.timer > 0) &&
@@ -551,6 +554,7 @@ static void clear_display_text_row(U8G2 *display, int row, int row_height)
 
 #define WCOL_STR "                 "
 void display_cw_buf_lcd(char *buf) {
+  if (ble_picker_active()) return;
   if (!display_is_main_loop()) {
     if (verbose & VERBOSE_SEQUENCE) {
       console->printf("[CWREQ ] tx=%d msg=%d focus=%d seq=%d text=\"%.20s\"\n",
@@ -651,7 +655,19 @@ void display_printStr(const char *s, byte ycol) {
 
 // Display a newline-delimited string on the left display.
 // The input may point to a string literal, so it must not be modified.
+static bool s_ble_picker_drawing = false;
+void display_ble_picker(const char *text) {
+  s_ble_picker_drawing = true;
+  upd_display_info_flash(text);
+  s_ble_picker_drawing = false;
+}
+void display_ble_picker_end() {
+  info_disp.timer = 0;
+  upd_display_info();
+  request_bandmap_update_on_demand();
+}
 void upd_display_info_flash(const char *s) {
+  if (ble_picker_active() && !s_ble_picker_drawing) return;
   if (defer_display(DISPLAY_REQ_INFO_FLASH, s)) return;
   select_left_display();
   u8g2_l->clearBuffer();  // clear the internal memory
@@ -705,6 +721,7 @@ void upd_display_info_flash(const char *s) {
 // flash messages.  Expiration returns to the bandmap in upd_display_info().
 void upd_display_info_flash_timed(const char *message, uint16_t duration_ms)
 {
+  if (ble_picker_active()) return;
   if (!message) return;
   if (!display_is_main_loop()) {
     if (s_display_queue == nullptr) return;
@@ -723,6 +740,7 @@ void upd_display_info_flash_timed(const char *message, uint16_t duration_ms)
 // function; in that case defer the actual I2C/display work to the main loop.
 // Row 0 is a small title and rows 1..5 are the latest five decoded lines.
 void upd_display_rtty_decoder(const char *s) {
+  if (ble_picker_active()) return;
   if (defer_display(DISPLAY_REQ_RTTY_RX, s)) return;
 
   select_left_display();
@@ -1555,6 +1573,7 @@ void init_info_display() {
 }
 void upd_display_info_signal()
 {
+  if (ble_picker_active()) return;
   // display information related with signal received
   // antenna selected
   // and rotator azimuth ( if enabled )
@@ -1626,6 +1645,7 @@ static int count_unworked_bandmap_entries(int band_index) {
 }
 
 void upd_display_info_contest_band_nearby(struct radio *radio) {
+  if (ble_picker_active()) return;
   select_left_display();
   u8g2_l->clearBuffer();
   if (plogw->f_console_emu) clear_display_emu(1);
@@ -1676,6 +1696,7 @@ void upd_display_info_contest_band_nearby(struct radio *radio) {
 
 
 void upd_display_info_contest_settings(struct radio *radio) {
+  if (ble_picker_active()) return;
   if (defer_display(DISPLAY_REQ_CONTEST_SETTINGS, nullptr, radio ? radio->rig_idx : -1)) return;
 
   //  struct radio *radio;
@@ -1705,8 +1726,12 @@ void upd_display_info_contest_settings(struct radio *radio) {
     nq += score.worked[0][i];
     nq += score.worked[1][i];
     np += score.worked[0][i] * plogw->cw_pts;
-    np += score.worked[1][i];
-    if (ja0_contest(plogw->contest_id)) np += score.ja0_bonus[i];
+    np += score.worked[1][i] * (plogw->contest_id == ARRL10M_ID ? 2 : 1);
+    if (ja0_contest(plogw->contest_id) || plogw->contest_id == SAITAMA_ID) np += score.ja0_bonus[i];
+    if (plogw->contest_id != SAITAMA_ID) {
+      const int pts = january_qso_points(plogw->contest_id, plogw->contest_name+2, LOG_MODETYPE_CW, i+1, NULL);
+      if (pts > 1) np += (pts-1) * (score.worked[0][i] + score.worked[1][i]);
+    }
     if (verbose & 1) {
       plogw->ostream->print("Band:");
       plogw->ostream->print(i);
@@ -1719,14 +1744,17 @@ void upd_display_info_contest_settings(struct radio *radio) {
     }
     nm += score.nmulti[i];
   }
-  if (ja0_contest(plogw->contest_id))
+  if (ja0_contest(plogw->contest_id) || plogw->contest_id == SAITAMA_ID ||
+      january_qso_points(plogw->contest_id, plogw->contest_name+2, LOG_MODETYPE_CW, 8, NULL) > 1)
     snprintf(dp->lcdbuf,sizeof(dp->lcdbuf),"Q:%d P:%d M:%d",nq,np,nm);
   else
     sprintf(dp->lcdbuf, "QSO:%d MUL:%d", nq, nm);
   display_printStr(dp->lcdbuf, 10 + 1);
 
   const char *s;
-  if (multi_list.multi[radio->bandid-1] != NULL) {
+  if (plogw->contest_id == ARRL10M_ID) {
+    s = arrl10m_multi_name(radio->multi);
+  } else if (multi_list.multi[radio->bandid-1] != NULL) {
     if ((radio->multi >= 0) && (multi_list.n_multi[radio->bandid-1] > radio->multi)) {
       s = multi_list.multi[radio->bandid-1]->name[radio->multi];
     } else {
@@ -1747,7 +1775,14 @@ void upd_display_info_contest_settings(struct radio *radio) {
   }
 
   // show multi list below
-  if (radio->bandid >= 1) {
+  if (plogw->contest_id == ARRL10M_ID) {
+    snprintf(dp->lcdbuf, sizeof(dp->lcdbuf), "CW %dQ %dM", score.worked[0][5], arrl10m_multi_count(LOG_MODETYPE_CW));
+    display_printStr(dp->lcdbuf, 13);
+    snprintf(dp->lcdbuf, sizeof(dp->lcdbuf), "SSB %dQ %dM", score.worked[1][5], arrl10m_multi_count(LOG_MODETYPE_PH));
+    display_printStr(dp->lcdbuf, 14);
+    snprintf(dp->lcdbuf, sizeof(dp->lcdbuf), "Score:%ld", (long)np * nm);
+    display_printStr(dp->lcdbuf, 15);
+  } else if (radio->bandid >= 1) {
   if ( (multi_list.multi[radio->bandid-1] != NULL) ) {
 
     sprintf(dp->lcdbuf, "Multi in %s MHz", band_str[radio->bandid - 1]);
@@ -1869,6 +1904,11 @@ static void print_wrapped_multi_item(int *row, int *column, const char *item) {
 }
 
 void upd_display_info_multi_nearby(struct radio *radio) {
+  if (ble_picker_active()) return;
+  if (plogw->contest_id == ARRL10M_ID) {
+    upd_display_info_contest_settings(radio);
+    return;
+  }
   begin_multi_info_display();
   display_multi_contest_pair();
 
@@ -1919,6 +1959,11 @@ void upd_display_info_multi_nearby(struct radio *radio) {
 }
 
 void upd_display_info_multi_bands(struct radio *radio) {
+  if (ble_picker_active()) return;
+  if (plogw->contest_id == ARRL10M_ID) {
+    upd_display_info_contest_settings(radio);
+    return;
+  }
   begin_multi_info_display();
   display_multi_contest_pair();
 
@@ -2104,6 +2149,7 @@ void show_summary(Stream *out) {
 // show non worked bandmap stations and worked QSOs for all non-masked bands
 // バンドマップのエントリー数の一覧を見ることによってバンドの状況がチェックできる。
 void upd_display_info_to_work_bandmap() {
+  if (ble_picker_active()) return;
   struct radio *radio;
 
   radio = so2r.radio_selected();
@@ -2173,6 +2219,7 @@ void upd_display_info_to_work_bandmap() {
 
 
 void upd_display_info_qso(int option) {
+  if (ble_picker_active()) return;
   // option 0: load and print on the left display
   // option 1: load and edit mode
   int pos, memo_pos;
@@ -2259,6 +2306,7 @@ end:
 
 
 void upd_display_info() {
+  if (ble_picker_active()) return;
   if (info_disp.timer != 0) {
     if (verbose &4) {
       console->print("upd_display_info():timer=");
@@ -2376,6 +2424,7 @@ static void bandmap_display_heap_trace(const char *tag) {
 }
 
 void upd_display_bandmap() {
+  if (ble_picker_active()) return;
   // The left OLED is the live satellite tracking display while SAT is ON.
   // Many normal UI paths request a bandmap redraw asynchronously; ignore
   // those redraws here so they cannot overwrite the satellite screen.

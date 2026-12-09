@@ -22,3 +22,8 @@ bool ble_queue_classic_forget(const char *mac);
 
 // -1 = request status; 0 = disable; 1 = enable (persisted on SUBCPU).
 void ble_queue_classic_auto(int value);
+
+// Main-loop-only local HID picker.
+void ble_picker_start(bool classic, bool scan);
+bool ble_picker_active();
+bool ble_picker_key(uint8_t key);

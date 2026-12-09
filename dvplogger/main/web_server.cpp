@@ -245,9 +245,9 @@ void process_web_ui_queue() {
         if (r->bandid > 0 && r->bandid <= N_BAND) {
           char exchange[LEN_EXCH + 1];
           strlcpy(exchange, snapshot.exch, sizeof(exchange));
-          int idx = multi_check(exchange, r->bandid);
+          int idx = multi_check_qso(exchange, snapshot.call, r->bandid, r->modetype);
           if (idx >= 0 && multi_list.multi[r->bandid - 1] &&
-              idx < multi_list.n_multi[r->bandid - 1])
+              idx < (plogw->contest_id == ARRL10M_ID ? 2 * ARRL10M_STRIDE : multi_list.n_multi[r->bandid - 1]))
             multi = multi_worked_get(&multi_list, r->bandid - 1, idx) ? 0 : 1;
         }
       }
@@ -397,9 +397,9 @@ void process_web_ui_queue() {
         if (valid && snapshot.exch[0] && radio->bandid <= N_BAND) {
           char exchange[LEN_EXCH + 1];
           strlcpy(exchange, snapshot.exch, sizeof(exchange));
-          int idx = multi_check(exchange, radio->bandid);
+          int idx = multi_check_qso(exchange, snapshot.call, radio->bandid, radio->modetype);
           if (idx >= 0 && multi_list.multi[radio->bandid - 1] &&
-              idx < multi_list.n_multi[radio->bandid - 1])
+              idx < (plogw->contest_id == ARRL10M_ID ? 2 * ARRL10M_STRIDE : multi_list.n_multi[radio->bandid - 1]))
             multi = multi_worked_get(&multi_list, radio->bandid - 1, idx) ? 0 : 1;
         }
         portENTER_CRITICAL(&s_op_check_mux);
@@ -6792,6 +6792,7 @@ static void update_web_bandmap_entry_flags(struct bandmap_entry *entry,
   // WORKED is monotonic during a contest.  Preserve it across refreshes;
   // a transient DUPE-query timeout must not expose the spot again.
   entry->flag &= ~BANDMAP_ENTRY_FLAG_NEWMULTI;
+  entry->arrl10m_multi_idx = -1;
 
   char *exch_history = nullptr;
   const int bandmode = bandmode_param(bandid, modetype[entry->mode]);
@@ -6799,8 +6800,9 @@ static void update_web_bandmap_entry_flags(struct bandmap_entry *entry,
                           &exch_history)) {
     entry->flag |= BANDMAP_ENTRY_FLAG_WORKED;
   }
-  if (exch_history) {
-    const int multi = multi_check(exch_history, bandid);
+  if (exch_history || plogw->contest_id == ARRL10M_ID) {
+    const int multi = multi_check_qso(exch_history, entry->station, bandid, modetype[entry->mode], true);
+    entry->arrl10m_multi_idx = plogw->contest_id == ARRL10M_ID ? multi : -1;
     if (multi >= 0 && !multi_worked_get(&multi_list, bandid - 1, multi)) {
       entry->flag |= BANDMAP_ENTRY_FLAG_NEWMULTI;
     }

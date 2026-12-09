@@ -27,6 +27,7 @@
 int get_entity_info(char *callsign,char *entity, char *entity_desc,
 		    char *cqzone, char *ituzone, char *continent,
 		    char *lat, char *lon, char *tz);
+int cty_entity_index(const char *callsign);
 void show_entity_info(char *callsign);
 float calc_azimuth(float to_longitude,float to_latitude,float from_longitude,float from_latitude);
 #endif

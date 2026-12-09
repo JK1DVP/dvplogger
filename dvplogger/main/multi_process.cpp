@@ -29,7 +29,9 @@
 #include "log.h"
 #include "so2r.h"
 #include "user_contest_md.h"
+#include "contest.h"
 #include "cty_chk.h"
+#include "bandmap.h"
 
 struct multi_list multi_list;
 
@@ -219,6 +221,76 @@ void clear_multi_worked() {
   memset(multi_list.multi_worked_bits, 0, sizeof(multi_list.multi_worked_bits));
 }
 
+// 0..127 regional, 128..474 CTY entities, 475..477 maritime.
+static_assert(128 + sizeof(entity_infos)/sizeof(entity_infos[0]) + 3 <= ARRL10M_STRIDE,
+              "ARRL10m entity range overflow");
+static_assert(2 * ARRL10M_STRIDE <= N_MULTI, "ARRL10m bitmap too small");
+static constexpr int arrl10m_mm_base = 128 + sizeof(entity_infos)/sizeof(entity_infos[0]);
+
+int arrl10m_multi(const char *exchange, const char *call, int band, int mode, bool spot) {
+  if (!arrl10m_band_mode_ok(band, mode) || !call || !*call) return -1;
+  const int offset = mode == LOG_MODETYPE_PH ? ARRL10M_STRIDE : 0;
+  const char *s = exchange ? exchange : "";
+  size_t len = strlen(call);
+  if (len >= 3 && strcasecmp(call + len - 3, "/MM") == 0) {
+    if (*s == 'R' || *s == 'r') ++s;
+    return s[0] >= '1' && s[0] <= '3' && s[1] == 0
+      ? offset + arrl10m_mm_base + s[0] - '1' : -1;
+  }
+  int entity = cty_entity_index(call);
+  if (entity < 0 || entity >= (int)(sizeof(entity_infos)/sizeof(entity_infos[0]))) return -1;
+  const char *prefix = entity_infos[entity].entity;
+  bool us = !strcmp(prefix,"K") || !strcmp(prefix,"KL") || !strcmp(prefix,"KH6");
+  bool ve = !strcmp(prefix,"VE");
+  bool xe = !strcmp(prefix,"XE");
+  if (us || ve || xe) {
+    if (!strcasecmp(s,"NL")) s = "NF";
+    if (!strcasecmp(s,"PEI")) s = "PE";
+    if (!strcasecmp(s,"NWT")) s = "NT";
+    for (int i = 0; i < 128 && multi_arrl10m.mul[i] && *multi_arrl10m.mul[i]; ++i) {
+      // Existing table: 51 US/DC, 14 Canada, 32 Mexico.
+      if ((us && i < 51) || (ve && i >= 51 && i < 65) || (xe && i >= 65)) {
+        if (!strcasecmp(s, multi_arrl10m.mul[i])) return offset + i;
+      }
+    }
+    return -1;
+  }
+  if (!spot) {
+    bool nonzero = false;
+    if (!*s) return -1;
+    for (; *s; ++s) {
+      if (*s < '0' || *s > '9') return -1;
+      if (*s != '0') nonzero = true;
+    }
+    if (!nonzero) return -1;
+  }
+  return offset + 128 + entity;
+}
+
+int multi_check_qso(char *exchange, const char *call, int band, int mode, bool spot) {
+  if (plogw->contest_id == ARRL10M_ID) return arrl10m_multi(exchange, call, band, mode, spot);
+  return exchange ? multi_check(exchange, band) : -1;
+}
+
+const char *arrl10m_multi_name(int index) {
+  if (index < 0 || index >= 2 * ARRL10M_STRIDE) return "Unknown";
+  index %= ARRL10M_STRIDE;
+  if (index < 97) return multi_arrl10m.name[index];
+  if (index >= 128 && index < arrl10m_mm_base) return entity_infos[index - 128].entity_desc;
+  if (index == arrl10m_mm_base) return "ITU Region 1";
+  if (index == arrl10m_mm_base + 1) return "ITU Region 2";
+  if (index == arrl10m_mm_base + 2) return "ITU Region 3";
+  return "Unknown";
+}
+
+int arrl10m_multi_count(int mode) {
+  int offset = mode == LOG_MODETYPE_PH ? ARRL10M_STRIDE : 0;
+  int n = 0;
+  for (int i = 0; i < ARRL10M_STRIDE; ++i)
+    if (multi_worked_get(&multi_list, ARRL10M_BAND - 1, offset + i)) ++n;
+  return n;
+}
+
 int multi_check(char *s,int bandid) {   // s: exch (such as in plogw->recv_exch +2)
   return multi_check_option(s,bandid,0);
 }
@@ -282,6 +354,7 @@ int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in
   if (bandid<=0|| bandid>N_BAND) return -1;
   //if (bandid<=0|| bandid>N_BAND) return 0;  
 
+  if (plogw->contest_id == TOYAMA_EMERGENCY_ID) return -2;
   if (multi_list.multi[bandid-1] == NULL) return 0;
   char exch_buf[10];
   char compound_multi_buf[10];  // field 0 of a compound exchange (e.g. CQWWRTTY zone)
@@ -459,21 +532,8 @@ int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in
     }
     break;
   case MULTI_TYPE_ARRL10M:
-    //    5.2.1 Multipliers count once on phone and once on CW.
-    //5.2.2 W/VE and Mexican states, the District of Columbia (DC), and Canadian Provinces
-    //and Territories plus Labrador. (See the ARRL Contest Multipliers List.)
-    //5.2.2.1 Hawaii (KH6) and Alaska (KL7) count as US states.
-    //5.2.3 DXCC entities
-    //5.2.4 ITU region
-    // --> allow all characters number 
-    tmp=0;
-    for (int i=0;i<len;i++) {
-      if (!isdigit(s[i])) tmp=1;
-    }
-    if (tmp==0) {
-      return 0;
-    }
-    break;
+    return -1; // must use multi_check_qso with callsign and mode
+
   case MULTI_TYPE_GL_NUMBERS: // HS was  check GL or numbers
     if (len==4) {
       // check
@@ -528,6 +588,15 @@ int multi_check_option(char *s,int bandid,int option) {   // s: exch (such as in
 void print_multi_list(Stream *out)
 {
   if (!out) out = console;
+  if (plogw->contest_id == ARRL10M_ID) {
+    out->printf("ARRL10m CW=%d SSB=%d\n", arrl10m_multi_count(LOG_MODETYPE_CW), arrl10m_multi_count(LOG_MODETYPE_PH));
+    for (int i = 0; i < ARRL10M_STRIDE; ++i) {
+      bool cw = multi_worked_get(&multi_list, ARRL10M_BAND - 1, i);
+      bool ph = multi_worked_get(&multi_list, ARRL10M_BAND - 1, i + ARRL10M_STRIDE);
+      if (cw || ph) out->printf("%c%c %s\n", cw ? 'C' : '-', ph ? 'P' : '-', arrl10m_multi_name(i));
+    }
+    return;
+  }
   struct radio *radio;
   radio=so2r.radio_selected();
   // show multi list below
@@ -659,7 +728,7 @@ void entry_multiplier(struct radio *radio) {
   }
   if (multi_list.multi[radio->bandid-1] == NULL) return;
   if (radio->multi < 0) return;
-  if (radio->multi >= multi_list.n_multi[radio->bandid-1]) {
+  if (radio->multi >= (plogw->contest_id == ARRL10M_ID ? 2 * ARRL10M_STRIDE : multi_list.n_multi[radio->bandid-1])) {
     if (!plogw->f_console_emu) {
       plogw->ostream->print("errortic multi id:");
       plogw->ostream->println(radio->multi);
@@ -667,7 +736,8 @@ void entry_multiplier(struct radio *radio) {
     return;
   }
   // new multi check ?
-  if (!multi_worked_get(&multi_list, radio->bandid - 1, radio->multi)) {
+  const bool new_multi = !multi_worked_get(&multi_list, radio->bandid - 1, radio->multi);
+  if (new_multi) {
     // new multi found
     // if (verbose & 1) {
     //	  plogw->ostream->print("new multi:");plogw->ostream->println(plogw->multi);
@@ -679,6 +749,7 @@ void entry_multiplier(struct radio *radio) {
     console->print(" bandid=");console->print((int)radio->bandid);console->print(" multi=");console->println((int)radio->multi);
   }
   multi_worked_set(&multi_list, radio->bandid - 1, radio->multi, true);
+  if (new_multi && plogw->contest_id == ARRL10M_ID) bandmap_arrl10m_refresh_multi(radio->multi);
 }
 
 

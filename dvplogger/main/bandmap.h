@@ -46,6 +46,7 @@ void process_bandmap_dupe_pending();
 void bandmap_dupe_pending_notify();
 void bandmap_dupe_rebuild_begin();
 void bandmap_dupe_rebuild_end();
+void bandmap_arrl10m_refresh_multi(int worked_multi);
 bool bandmap_dupe_rebuild_active();
 void init_bandmap_entry(struct bandmap_entry *p) ;
 void stamp_bandmap_entry(struct bandmap_entry *p);

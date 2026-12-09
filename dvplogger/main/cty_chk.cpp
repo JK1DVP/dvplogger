@@ -140,6 +140,28 @@ const struct prefix_list *search_cty(char *callsign)
   return NULL;
 }
 
+int cty_entity_index(const char *callsign) {
+  if (!callsign || !*callsign) return -1;
+  char call[LEN_CALLSIGN + 1];
+  strlcpy(call, callsign, sizeof(call));
+  for (char *p = call; *p; ++p) *p = toupper((unsigned char)*p);
+  const struct prefix_list *match = search_cty(call);
+  if (!match) return -1;
+  int idx = match->entity_idx;
+  const char *p = entity_infos[idx].entity;
+  if (*p != '*') return idx;
+  const char *parent = nullptr;
+  if (!strcmp(p, "*4U1V")) parent = "OE";
+  else if (!strcmp(p, "*GM/s")) parent = "GM";
+  else if (!strcmp(p, "*IG9") || !strcmp(p, "*IT9")) parent = "I";
+  else if (!strcmp(p, "*JW/b")) parent = "JW";
+  else if (!strcmp(p, "*TA1")) parent = "TA";
+  if (parent) for (unsigned i = 0; i < sizeof(entity_infos)/sizeof(entity_infos[0]); ++i) {
+    if (!strcmp(entity_infos[i].entity, parent)) return i;
+  }
+  return -1;
+}
+
 int get_entity_info(char *callsign,char *entity, char *entity_desc,
 		    char *cqzone, char *ituzone, char *continent,
 		    char *lat, char *lon, char *tz)

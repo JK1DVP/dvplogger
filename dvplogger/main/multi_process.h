@@ -29,6 +29,17 @@ void init_multi(const struct multi_item *multi, int start_band, int stop_band) ;
 void clear_multi_worked() ;
 int multi_check_option(char *s,int bandid,int option);   // s: exch (such as in plogw->recv_exch +2)
 int multi_check(char *s,int bandid);
+// ARRL10m uses disjoint CW/phone ranges within the existing 10m bitmap.
+constexpr int ARRL10M_ID = 20;
+constexpr int ARRL10M_BAND = 6;
+constexpr int ARRL10M_STRIDE = 512;
+int arrl10m_multi(const char *exchange, const char *call, int band, int mode, bool spot = false);
+int multi_check_qso(char *exchange, const char *call, int band, int mode, bool spot = false);
+const char *arrl10m_multi_name(int index);
+int arrl10m_multi_count(int mode);
+static inline bool arrl10m_band_mode_ok(int band, int mode) {
+  return band == ARRL10M_BAND && (mode == LOG_MODETYPE_CW || mode == LOG_MODETYPE_PH);
+}
 #define EXCHANGE_MAX_FIELDS 3
 struct exchange_fields {
   int count;

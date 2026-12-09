@@ -28,6 +28,7 @@
 #include "decl.h"
 #include "variables.h"
 #include "multi_process.h"
+#include "bandmap.h"
 #include "dupechk.h"
 #include "multi.h"
 #include "display.h"
@@ -67,10 +68,10 @@ const struct contest_definition contest_defs[N_CONTEST+1] = {
   { 3,"CQWW"       ,CW_PH_DUPE_NG,1,MULTI_TYPE_CQWW,&multi_cqzones,-1,-1,NULL,-1,-1 },
   {44,"CQWWRTTY"   ,CW_PH_DUPE_NG,1,MULTI_TYPE_CQWWRTTY,&multi_cqzones,-1,-1,NULL,-1,-1 },
   {15,"ARRLDX"     ,CW_PH_DUPE_NG,1,MULTI_TYPE_ARRLDX ,&multi_arrldx, -1,-1,NULL,-1,-1 },
-  {20,"ARRL10m"    ,CW_PH_DUPE_OK,1,MULTI_TYPE_ARRL10M,&multi_arrl10m, -1,-1,NULL,-1,-1 },    
+  {20,"ARRL10m"    ,CW_PH_DUPE_OK,4,MULTI_TYPE_ARRL10M,&multi_arrl10m, -1,-1,NULL,-1,-1 },
   { 1,"TAMAGAWA"   ,CW_PH_DUPE_OK,2,MULTI_TYPE_NORMAL,&multi_tama,-1,-1,       NULL,-1,-1 },
   { 2,"TOKYOUHF"   ,CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_tokyouhf,-1,-1,NULL,-1,-1 },
-  { 4,"Saitama"    ,CW_PH_DUPE_OK,1,MULTI_TYPE_NORMAL,&multi_saitama_int,-1,-1,NULL,-1,-1 },
+  { 4,"Saitama"    ,CW_PH_DUPE_OK,2,MULTI_TYPE_NORMAL,&multi_saitama_int,-1,-1,NULL,-1,-1 },
   { 5,"KCJ"        ,CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_kcj,-1,-1,NULL,-1,-1 },
   { 6,"KantoUHF"   ,CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_kantou,-1,-1,NULL,-1,-1 },
   {10,"KanagawaInt",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,&multi_knint,-1,-1,NULL,-1,-1 },
@@ -115,10 +116,42 @@ const struct contest_definition contest_defs[N_CONTEST+1] = {
   {51,"JA0-35",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
   {52,"JA0-7", CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
   {53,"JA0-18",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
+  {TOYAMA_EMERGENCY_ID,"ToyamaEmergency",CW_PH_DUPE_NG,1,MULTI_TYPE_NORMAL,NULL,-1,-1,NULL,-1,-1 },
   { -1,""         ,0   ,0,0,NULL,-1,-1,NULL,-1,-1  }
 };
 //  { 0,"NOMULTI"   ,CW_PH_DUPE_NG,1,0,&multi_test_line,-1,-1,NULL,-1,-1 }, 
 
+
+// The January MD profiles retain their official mask during MAKEDUPE,
+// even when another contest is active or a stale mask was saved earlier.
+int january_md_dupe_mask(const char *name) {
+  if (!name) return -1;
+  if (!strcasecmp(name, "UserHyogoIn") || !strcasecmp(name, "UserHyogoOut")) return CW_PH_DUPE_NG;
+  if (!strcasecmp(name, "UserKumamotoIn") || !strcasecmp(name, "UserKumamotoOut") ||
+      !strcasecmp(name, "UserMiyagiIn") || !strcasecmp(name, "UserMiyagiOut") ||
+      !strcasecmp(name, "UserKyotoIn") || !strcasecmp(name, "UserKyotoOut")) return CW_PH_DUPE_OK;
+  return -1;
+}
+
+// Return -1 for contests outside this small special-scoring group.
+int january_qso_points(int contest_id, const char *name, int mode, int band, const char *exchange) {
+  if (contest_id == SAITAMA_ID) {
+    bool local = false;
+    if (exchange && strncmp(exchange, "13", 2) == 0) {
+      for (int i = 0; i < N_MULTI && multi_saitama_int.mul[i] && *multi_saitama_int.mul[i]; ++i) {
+        if (strcmp(exchange, multi_saitama_int.mul[i]) == 0) { local = true; break; }
+      }
+    }
+    return (mode == LOG_MODETYPE_CW ? 2 : 1) + (local ? 1 : 0);
+  }
+  if (name && (strcasecmp(name, "UserMiyagiIn") == 0 || strcasecmp(name, "UserMiyagiOut") == 0)) {
+    if (band >= 10 && band <= 13) return 3;
+    if (band == 8 || band == 9) return 2;
+    return 1;
+  }
+  if (contest_id == TOYAMA_EMERGENCY_ID) return 1;
+  return -1;
+}
 
 namespace {
 
@@ -324,7 +357,8 @@ static uint8_t previous_contest_dupe_id_impl() {
 static int contest_dupe_mask_for_name_impl(const char *name, int built_in_id,
                                            int fallback_mask) {
   if (is_user_md_contest_name(name)) {
-    int mask;
+    int mask = january_md_dupe_mask(name);
+    if (mask >= 0) return mask;
     if (get_contest_runtime_dupe_mask(name, &mask)) return mask;
     return fallback_mask;
   }
@@ -681,8 +715,8 @@ void set_contest_id() {
       plogw->multi_type=contest_defs[i].multi_type;
       plogw->cw_pts=contest_defs[i].cw_pts;
       // set multi
-      if (ja0_contest(plogw->contest_id)) {
-        init_multi(NULL, -1, -1); // ALL JA0 uses index/bitset, no string table
+      if (ja0_contest(plogw->contest_id) || plogw->contest_id == TOYAMA_EMERGENCY_ID) {
+        init_multi(NULL, -1, -1); // JA0 uses index/bitset; Toyama uses only DUPE
       }
       if (contest_defs[i].multi1!=NULL) {
 	init_multi(contest_defs[i].multi1,contest_defs[i].multi1_start_band,contest_defs[i].multi1_stop_band);
@@ -690,6 +724,7 @@ void set_contest_id() {
       if (contest_defs[i].multi2!=NULL) {
 	init_multi(contest_defs[i].multi2,contest_defs[i].multi2_start_band,contest_defs[i].multi2_stop_band);
       }
+      if (plogw->contest_id == ARRL10M_ID) clear_multi_worked();
       apply_contest_runtime_preset(plogw->contest_name + 2);
       note_contest_selection(plogw->contest_id, plogw->contest_name + 2);
       upd_display_info_contest_settings(so2r.radio_selected());
@@ -715,7 +750,7 @@ bool previous_contest_sent_exch(char *out, size_t out_size) {
   return get_contest_runtime_sent_exch(previous_contest.name, out, out_size);
 }
 
-int previous_contest_multi_check(const char *exch, int bandid) {
+int previous_contest_multi_check(const char *exch, int bandid, const char *call, int mode) {
   if (!previous_contest_valid || exch == NULL || *exch == '\0') return -1;
 
   if (is_user_md_contest_name(previous_contest.name))
@@ -732,6 +767,8 @@ int previous_contest_multi_check(const char *exch, int bandid) {
   // User-defined MD contests need their loaded runtime table; do not disturb
   // the active contest to load another one during a RUN QSO.
   if (def == NULL) return -1;
+  if (def->id == TOYAMA_EMERGENCY_ID) return -2;
+  if (def->id == ARRL10M_ID) return arrl10m_multi(exch, call, bandid, mode);
 
   // multi_list is a little over 3 kB with the current N_BAND/N_MULTI values.
   // Do not copy it onto the Arduino main-task stack. Normal operation often
@@ -806,6 +843,7 @@ void contest_stats_record_rebuild(uint8_t contest_id, unsigned char bandmode,
   const int modetype = bandmode % 4;
   if (bandid < 1 || bandid >= N_BAND) return;
 
+  if (contest_id == ARRL10M_ID && !arrl10m_band_mode_ok(bandid, modetype)) return;
   int slot = contest_stats_get(contest_id);
   contest_stats[slot].score_data.worked[
       modetype == LOG_MODETYPE_CW ? 0 : 1][bandid - 1]++;
@@ -813,15 +851,21 @@ void contest_stats_record_rebuild(uint8_t contest_id, unsigned char bandmode,
   if (ja0_contest(contest_id) && !ja0_band_ok(contest_id, bandid)) return;
   if (ja0_contest(contest_id) && ja0_in_area(hiscall))
     contest_stats[slot].score_data.ja0_bonus[bandid - 1] += 2;
+  if (contest_id == SAITAMA_ID)
+    contest_stats[slot].score_data.ja0_bonus[bandid - 1] +=
+        january_qso_points(SAITAMA_ID, NULL, modetype, bandid, recv_exch) - (modetype == LOG_MODETYPE_CW ? 2 : 1);
+  if (contest_id == TOYAMA_EMERGENCY_ID) return;
   int multi = -1;
   char tmp[LEN_EXCH + 1];
   strlcpy(tmp, recv_exch ? recv_exch : "", sizeof(tmp));
   if (ja0_contest(contest_id))
     multi = ja0_multi_index(plogw->my_callsign+2,hiscall);
+  else if (contest_id == ARRL10M_ID)
+    multi = arrl10m_multi(tmp, hiscall, bandid, modetype);
   else if (is_active)
     multi = multi_check(tmp, bandid);
   else if (is_previous)
-    multi = previous_contest_multi_check(tmp, bandid);
+    multi = previous_contest_multi_check(tmp, bandid, hiscall, modetype);
 
   if (multi >= 0 && multi < N_MULTI) {
     uint8_t *cell = &contest_stats[slot].multi_worked_bits[bandid - 1][multi >> 3];
@@ -841,6 +885,7 @@ void contest_stats_finish_rebuild(bool valid) {
   for (int i = 0; i < 2; ++i)
     if (contest_stats[i].valid) contest_stats[i].rebuilt = true;
   contest_stats_restore_current();
+  bandmap_arrl10m_refresh_multi(-1);
   // Compact post-rebuild baseline, useful for comparing with JA9MULTI LIVE.
   if (strcmp(plogw->contest_name + 2, "JA9HFInt") == 0) {
     int qsos = 0, multipliers = 0, bitmap_count = 0;
@@ -893,12 +938,15 @@ bool contest_stats_restore_current() {
 }
 
 void contest_stats_record_secondary(uint8_t contest_id, int modetype, int bandid,
-                                    int multi, bool is_dupe) {
+                                    int multi, bool is_dupe, const char *exchange) {
   if (bandid < 1 || bandid >= N_BAND) return;
   int slot = contest_stats_get(contest_id);
   if (!is_dupe)
     contest_stats[slot].score_data.worked[
         modetype == LOG_MODETYPE_CW ? 0 : 1][bandid - 1]++;
+  if (!is_dupe && contest_id == SAITAMA_ID)
+    contest_stats[slot].score_data.ja0_bonus[bandid - 1] +=
+        january_qso_points(SAITAMA_ID, NULL, modetype, bandid, exchange) - (modetype == LOG_MODETYPE_CW ? 2 : 1);
   if (!is_dupe && multi >= 0 && multi < N_MULTI) {
     uint8_t *cell = &contest_stats[slot].multi_worked_bits[bandid - 1][multi >> 3];
     uint8_t mask = (uint8_t)(1U << (multi & 7));

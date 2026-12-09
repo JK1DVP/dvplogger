@@ -66,4 +66,6 @@ void upd_display_info() ;
 void clear_display_emu(int side) ;
 void upd_disp_info_qso_entry() ;
 void upd_display_bandmap() ;
+void display_ble_picker(const char *text);
+void display_ble_picker_end();
 #endif

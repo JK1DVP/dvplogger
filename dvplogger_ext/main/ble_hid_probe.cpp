@@ -45,7 +45,7 @@ static bool classic_forget_requested = false;
 static char classic_saved_mac[18] = {};
 static bool classic_saved_ready = false;
 static char classic_forget_mac[18] = {};
-// Shared opt-in auto reconnect: only the last successful HID transport is tried.
+// Shared default-on auto reconnect: only the last successful HID transport is tried.
 // Keep the existing Classic NVS keys and MUX commands for compatibility.
 static char ble_saved_mac[18] = {};
 static uint8_t ble_saved_type = 0;
@@ -54,7 +54,7 @@ static bool ble_store_pending = false;
 static uint8_t ble_store_addr[6] = {};
 static uint8_t ble_store_type = 0;
 static bool connected_close_requested = false;
-static bool classic_auto_enabled = false;
+static bool classic_auto_enabled = true;
 static bool classic_auto_suspended = false; // manual Disconnect pauses until next enable/connect/reboot
 static uint32_t classic_auto_next_ms = 0;
 static uint32_t classic_auto_retry_ms = 3000;
@@ -181,7 +181,7 @@ static void mouse_wire_enqueue(uint8_t source, const uint8_t *data) {
 }
 static volatile bool bt_raw_enabled = false; // OFF on every boot
 // iClever IC-BK20 SE only: Fn-less media row -> ordinary F1..F12.
-// Persistent opt-in setting; callbacks only enqueue, processing is in SUB loop.
+// Persistent auto reconnect setting; callbacks only enqueue, processing is in SUB loop.
 static volatile bool bt_fnlock_enabled = false;
 static volatile bool bt_fnlock_pending = false;
 static volatile int bt_fnlock_requested = -1; // -1=status, 0=off, 1=on
@@ -481,7 +481,7 @@ void ble_hid_probe_init()
   Preferences p;
   if (p.begin("dvphid", true)) {
     String saved = p.isKey("classic") ? p.getString("classic", "") : String();
-    classic_auto_enabled = p.isKey("auto") ? p.getBool("auto", false) : false;
+    classic_auto_enabled = p.isKey("auto") ? p.getBool("auto", true) : true;
     bt_fnlock_enabled = p.isKey("fnlock") ? p.getBool("fnlock", false) : false;
     if (saved.length() == 17) snprintf(classic_saved_mac, sizeof(classic_saved_mac), "%s", saved.c_str());
     // One 7-byte record: address + address type. Keep bond keys in Bluedroid.
@@ -532,7 +532,10 @@ bool ble_hid_probe_rescan()
   if (!callback_registered || !scan_configured || connecting || connected ||
       classic_scanning || classic_scan_requested || scan_active) return false;
   scan_active = true;
-  if (esp_ble_gap_start_scanning(10) == ESP_OK) return true;
+  if (esp_ble_gap_start_scanning(10) == ESP_OK) {
+    classic_auto_schedule(90000);
+    return true;
+  }
   scan_active = false;
   return false;
 }
@@ -555,6 +558,7 @@ bool ble_hid_probe_connect(const char *mac, int addr_type)
 bool ble_hid_probe_classic_scan() {
   if (!hidh_ready || classic_scanning || connecting || connected || scan_active) return false;
   classic_scan_requested = true;
+  classic_auto_schedule(90000);
   return true;
 }
 bool ble_hid_probe_classic_forget(const char *mac) {

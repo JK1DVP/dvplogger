@@ -1079,9 +1079,9 @@ void entry_makedupe_bulk_subcpu(char *s) {
 
   {
     char accepted[56];
-    snprintf(accepted, sizeof(accepted), "dupebulka:%u|%u|%.*s",
+    snprintf(accepted, sizeof(accepted), "dupebulka:%u|%u|%.*s|%.*s",
              (unsigned int)contest_id, (unsigned int)bandmode,
-             LEN_EXCH, recv_exch);
+             LEN_CALLSIGN, callsign, LEN_EXCH, recv_exch);
     mux_transport.send_pkt(MUX_PORT_EXT_BRD_CTRL, MUX_PORT_MAIN_BRD_CTRL,
                            (unsigned char *)accepted, strlen(accepted));
   }

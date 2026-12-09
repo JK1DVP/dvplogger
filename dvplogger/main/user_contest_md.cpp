@@ -427,6 +427,9 @@ static bool parse_md_buffer() {
     i += fields;
   }
 
+  // Named January profiles override only the mode mask, not the MD contents.
+  const int official_mask = january_md_dupe_mask(ctx.contest_name);
+  if (official_mask >= 0) ctx.dupe_mask = official_mask;
   free(tokens);
   if (ctx.count == 0) {
     set_error("no supported multiplier found");

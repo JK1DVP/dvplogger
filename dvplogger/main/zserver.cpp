@@ -34,6 +34,7 @@
 #include "AsyncTCP.h"
 #include "so2r.h"
 #include "qso.h"
+#include "contest.h"
 #include "cw_keying.h"
 #include "timekeep.h"
 #include "cp932_utf8.h"
@@ -769,7 +770,9 @@ static bool zmerge_build_putlog(const union qso_union_tag *rec, uint32_t qsoid,
   append_field(buf, buf_size, "0");
   char qmode[8];
   fixed_field_to_cstr(qmode, sizeof(qmode), rec->entry.mode, sizeof(rec->entry.mode));
-  snprintf(tmp, sizeof(tmp), "%d", !strcmp(qmode, "CW") ? plogw->cw_pts : 1);
+  const int jan_points = january_qso_points(plogw->contest_id, plogw->contest_name+2,
+      !strcmp(qmode, "CW") ? LOG_MODETYPE_CW : LOG_MODETYPE_PH, bandid, rcvexch);
+  snprintf(tmp, sizeof(tmp), "%d", jan_points >= 0 ? jan_points : (!strcmp(qmode, "CW") ? plogw->cw_pts : (plogw->contest_id == 20 ? 2 : 1)));
   append_field(buf, buf_size, tmp);
   append_field(buf, buf_size, plogw->my_name + 2);
   append_field(buf, buf_size, memo);

@@ -873,7 +873,13 @@ void get_info_cluster(const char *ssrc) {
     entry_allband->flag &= ~BANDMAP_ENTRY_FLAG_NEWMULTI;
   }
   */
-  if (exch_history!=NULL) {
+  entry->arrl10m_multi_idx = -1;
+  if (plogw->contest_id == ARRL10M_ID) {
+    int multi = arrl10m_multi(exch_history, stn, bandid, modetype, true);
+    entry->arrl10m_multi_idx = multi;
+    if (multi >= 0 && !multi_worked_get(&multi_list, bandid-1, multi))
+      entry->flag |= BANDMAP_ENTRY_FLAG_NEWMULTI;
+  } else if (exch_history!=NULL) {
     sprintf(buf,"exch history found for %s: %s\n",stn,exch_history);
     console->print(buf);
 

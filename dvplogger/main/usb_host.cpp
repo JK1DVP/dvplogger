@@ -41,6 +41,7 @@
 #include <BTHID.h>
 #include "keyboard.h"
 #include "ui.h"
+#include "ble_control.h"
 #include "cat.h"
 #include "cw_keying.h"
 #include "display.h"
@@ -2951,6 +2952,7 @@ void KbdRptParser::repeat_modifier_change(uint8_t after) {
 }
 
 void KbdRptParser::process_key_repeat() {
+  if (ble_picker_active()) { repeat_key_ = 0; return; }
   if (!repeat_key_) return;
   const uint32_t now = millis();
   if ((int32_t)(now - repeat_next_ms_) < 0) return;
@@ -2966,6 +2968,7 @@ void KbdRptParser::process_key_repeat() {
 }
 
 void KbdRptParser::OnControlKeysChanged(uint8_t before, uint8_t after) {
+  if (ble_picker_active()) { repeat_modifier_change(after); return; }
   repeat_modifier_change(after);
 
   MODIFIERKEYS beforeMod;
@@ -3063,7 +3066,8 @@ void KbdRptParser::OnKeyPressed(uint8_t key) {
 };
 
 void KbdRptParser::OnKeyDown(uint8_t mod, uint8_t key) {
-  repeat_key_down(mod, key);
+  if (ble_picker_active()) repeat_key_ = 0;
+  else repeat_key_down(mod, key);
 
   MODIFIERKEYS modkey;
   *((uint8_t *)&modkey) = mod;

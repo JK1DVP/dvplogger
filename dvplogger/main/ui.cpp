@@ -800,7 +800,31 @@ void contest_pick_service() {
   }
 }
 
+static void start_local_hid_picker(bool classic, bool scan) {
+  for (int i=0; i<N_RADIO; ++i) if (radio_list[i].ptt || radio_list[i].ptt_stat) {
+    upd_display_info_flash("HID setup\nTX active\nTry again in RX");
+    return;
+  }
+  if (plogw->sat) { upd_display_info_flash("HID setup\nExit SAT first"); return; }
+  if (so2r.sequence_mode() == SO2R::SO2R_ALTCQ) so2r.altcq_pause();
+  so2r.cancel_msg_tx();
+  ble_picker_start(classic,scan);
+}
 void on_key_down(MODIFIERKEYS modkey, uint8_t key, uint8_t c) {
+  if (ble_picker_active()) {
+    plogw->count_autopoweroff = 0;
+    if (key == 0x29) {
+      so2r.cancel_msg_tx();
+      if (so2r.sequence_mode() == SO2R::SO2R_ALTCQ) so2r.altcq_pause();
+      keying(0);
+      for (int i=0; i<N_RADIO; ++i) if (radio_list[i].ptt || radio_list[i].ptt_stat) {
+        radio_list[i].ptt = 0;
+        set_ptt_rig(&radio_list[i],0);
+      }
+    }
+    ble_picker_key(key);
+    return;
+  }
 
 const bool wifi_password_entry = so2r.radio_selected()->ptr_curr == 26;
 if (!wifi_password_entry && key == 0x1f) {
@@ -1696,7 +1720,7 @@ if (!wifi_password_entry && key == 0x1f) {
 	  reverse_search_multi();
 	  break; 
 	case 1: // in exchange input, search multi from the number (multi_check)
-	  radio->multi = multi_check_option(radio->recv_exch+2,radio->bandid,1);
+	  radio->multi = (plogw->contest_id == ARRL10M_ID ? multi_check_qso(radio->recv_exch+2,radio->callsign+2,radio->bandid,radio->modetype) : multi_check_option(radio->recv_exch+2,radio->bandid,1));
 	  //	  serial.print("multi checked ");
 	  //	  serial.print(radio->multi);	  
 	  upd_display_info_contest_settings(radio);
@@ -1951,7 +1975,7 @@ if (!wifi_password_entry && key == 0x1f) {
           upd_display_info_multi_bands(radio);
           radio->multi = saved_multi;
         } else {
-          radio->multi = multi_check_option(radio->recv_exch + 2, radio->bandid, 1);
+          radio->multi = multi_check_qso(radio->recv_exch+2,radio->callsign+2,radio->bandid,radio->modetype);
           upd_display_info_multi_bands(radio);
         }
         break;
@@ -1970,7 +1994,7 @@ if (!wifi_password_entry && key == 0x1f) {
           upd_display_info_multi_bands(radio);
           radio->multi = saved_multi;
         } else {
-          radio->multi = multi_check_option(radio->recv_exch + 2, radio->bandid, 1);
+          radio->multi = multi_check_qso(radio->recv_exch+2,radio->callsign+2,radio->bandid,radio->modetype);
           upd_display_info_multi_nearby(radio);
         }
         break;
@@ -2783,6 +2807,11 @@ void process_enter(int option) {
       if (!plogw->f_off_contest) break;
     }
 
+    if (plogw->contest_id == ARRL10M_ID && !arrl10m_band_mode_ok(radio->bandid, radio->modetype) && !plogw->f_off_contest) {
+      upd_display_info_flash("ARRL10m: 28MHz\nCW/SSB ONLY");
+      info_disp.timer = 2000;
+      break;
+    }
     if (ja0_contest(plogw->contest_id) &&
         !ja0_band_ok(plogw->contest_id, radio->bandid) &&
         !plogw->f_off_contest) {
@@ -2796,7 +2825,7 @@ void process_enter(int option) {
     radio->multi = ja0_contest(plogw->contest_id)
         ? (ja0_band_ok(plogw->contest_id, radio->bandid)
           ? ja0_multi_index(plogw->my_callsign+2, radio->callsign+2) : -1)
-        : multi_check(radio->recv_exch+2,radio->bandid);
+        : multi_check_qso(radio->recv_exch+2,radio->callsign+2,radio->bandid,radio->modetype);
     //   plogw->ostream->println("contest multi checking0");
     if (check_multi_contest() && radio->multi == -1) {
       // In a normal contest an invalid multiplier prevents logging, as before.
@@ -2836,8 +2865,8 @@ void process_enter(int option) {
     print_qso_log();
 
     if (dual_contest_qso) {
-      const int m2 = previous_contest_multi_check(secondary_exch, radio->bandid);
-      const bool m2_ok = (m2 >= 0);
+      const int m2 = previous_contest_multi_check(secondary_exch, radio->bandid, radio->callsign+2, radio->modetype);
+      const bool m2_ok = (m2 >= 0 || (secondary_id == TOYAMA_EMERGENCY_ID && m2 == -2));
       plogw->ostream->printf(
           "DUAL SECONDARY: contest=<%s> id=%d exch=<%s> multi=%d\n",
           secondary_contest, secondary_id, secondary_exch, m2);
@@ -2866,7 +2895,7 @@ void process_enter(int option) {
         }
         set_dupechk_contest_id(saved_dupe_id);
         contest_stats_record_secondary(secondary_dupe_id, radio->modetype,
-                                       radio->bandid, m2, secondary_is_dupe);
+                                       radio->bandid, m2, secondary_is_dupe, secondary_exch);
         const char *m1_name = plogw->contest_name + 2;
         const char *m2_name = secondary_contest;
         if (strncasecmp(m1_name, "User", 4) == 0) m1_name += 4;
@@ -2889,6 +2918,8 @@ void process_enter(int option) {
       if (!radio->dupe) {
 	// update statistics in score
 	score.worked[radio->modetype == LOG_MODETYPE_CW ? 0 : 1][radio->bandid - 1]++;
+        if (plogw->contest_id == SAITAMA_ID)
+          score.ja0_bonus[radio->bandid - 1] += january_qso_points(SAITAMA_ID, NULL, radio->modetype, radio->bandid, radio->recv_exch+2) - (radio->modetype == LOG_MODETYPE_CW ? 2 : 1);
         if (ja0_contest(plogw->contest_id) && ja0_in_area(radio->callsign+2))
           score.ja0_bonus[radio->bandid - 1] += 2;
 	entry_dupechk(so2r.radio_qso_process());
@@ -3730,15 +3761,14 @@ void process_enter(int option) {
     }
 
     if (strcmp(radio->callsign + 2, "BLESCAN") == 0) {
-      ble_queue_rescan();
       clear_buf(radio->callsign);
-      upd_display_info_flash("BLE SCAN requested\nOpen /ble web page");
+      start_local_hid_picker(false,true);
       break;
     }
     if (strcmp(radio->callsign + 2, "BLELIST") == 0) {
       ble_print_list(console);
       clear_buf(radio->callsign);
-      upd_display_info_flash("BLE list printed\nto serial console");
+      start_local_hid_picker(false,false);
       break;
     }
     if (strncmp(radio->callsign + 2, "BLESELECT", 9) == 0) {
@@ -3786,12 +3816,12 @@ void process_enter(int option) {
       break;
     }
     if (strcmp(radio->callsign + 2,"BTSCAN") == 0) {
-      ble_queue_classic_scan(); clear_buf(radio->callsign);
-      upd_display_info_flash("Classic scan queued\nSee /ble"); break;
+      clear_buf(radio->callsign);
+      start_local_hid_picker(true,true); break;
     }
     if (strcmp(radio->callsign + 2,"BTLIST") == 0) {
       ble_print_classic_list(console); clear_buf(radio->callsign);
-      upd_display_info_flash("Classic list printed\nto console"); break;
+      start_local_hid_picker(true,false); break;
     }
     if (strncmp(radio->callsign + 2,"BTSELECT",8) == 0) {
       bool ok=ble_select_classic(atoi(radio->callsign+10));
@@ -4799,7 +4829,7 @@ void logw_handler(char key, char c)
       radio->multi = ja0_contest(plogw->contest_id)
         ? (ja0_band_ok(plogw->contest_id, radio->bandid)
           ? ja0_multi_index(plogw->my_callsign+2, radio->callsign+2) : -1)
-        : multi_check(primary_exch, radio->bandid);
+        : multi_check_qso(primary_exch,radio->callsign+2,radio->bandid,radio->modetype);
       if (radio->multi >= 0) {
 	upd_display_info_multi_bands(radio);
       }
@@ -5186,6 +5216,7 @@ Gesture gs[3];
 void reset_mouse() { for (auto &g:gs) g=Gesture(); }
 void reset_motion(Gesture &g) { g.x=g.y=g.axis=0; g.done=false; g.motion=false; g.hist_pos=g.hist_n=0; }
 bool mouse_safe() {
+  if (ble_picker_active()) return false;
   if (plogw->sat || !so2r.radio_selected()->enabled) return false;
   for (int i=0;i<N_RADIO;i++) if (radio_list[i].ptt || radio_list[i].ptt_stat) return false;
   return true;

@@ -741,6 +741,7 @@ struct bandmap_entry {
 //  char station[10];
   char station[LEN_CALLSIGN+1];
   byte mode;
+  int16_t arrl10m_multi_idx; // reuses the two alignment bytes before time (ESP32)
   int time;
   uint16_t receive_order; // arrival order within the same second
   byte type ; // 1 .. qso/s&p bit 2 ... cluster bit  ... (3= qso and cluster)
@@ -842,7 +843,7 @@ struct callhist {
 struct score {
   int worked[2][N_BAND]; // number of QSOs for the band , 0 LOG_MODETYPE_CW 1 else
   int nmulti[N_BAND]; // number of multi
-  int ja0_bonus[N_BAND]; // ALL JA0: +2 for each 0-area QSO (base point=1)
+  int ja0_bonus[N_BAND]; // Contest-local bonus: JA0 +2; Saitama +1 for in-prefecture QSO
 };
 
 //#define N_SATELLITES 21

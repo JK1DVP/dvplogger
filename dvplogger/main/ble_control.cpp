@@ -1,4 +1,5 @@
 #include "ble_control.h"
+#include "display.h"
 #include <ESPAsyncWebServer.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
@@ -34,6 +35,13 @@ static char pending_address[18]={};
 static uint8_t pending_type=0;
 static char connection[100]="not connected";
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+enum PickerPhase : uint8_t { PICK_OFF, PICK_SCAN, PICK_SELECT, PICK_CONNECT, PICK_RESULT };
+static PickerPhase picker = PICK_OFF;
+static bool picker_classic = false;
+static int picker_index = 0;
+static uint32_t picker_since = 0, picker_hash = 0;
+static bool picker_dirty = false;
+static void picker_service();
 // Persist a user-supplied name using the canonical MAC (12 hex digits).
 // GAP discovery remains owned by BluetoothSerial, so no conflicting callbacks.
 static bool valid_mac(const char *mac) {
@@ -241,6 +249,7 @@ void ble_service() {
   portEXIT_CRITICAL(&lock);
   if (!f_mux_transport) {
     if(scan||connect||classic_connect||classic_scan||classic_forget||disconnect||auto_cmd) ble_handle_sub_report("conn MUX unavailable");
+    picker_service();
     return;
   }
   if (auto_cmd) {
@@ -276,6 +285,7 @@ void ble_service() {
     mux_transport.send_pkt(MUX_PORT_MAIN_BRD_CTRL,MUX_PORT_EXT_BRD_CTRL,
                            (unsigned char*)cmd,strlen(cmd));
   }
+  picker_service();
 }
 bool ble_select_index(int index) {
   portENTER_CRITICAL(&lock);
@@ -308,6 +318,118 @@ void ble_print_classic_list(Stream *out) {
     String alias=classic_alias(snap[i].address);
     out->printf("BT %u %s RSSI=%d name=%s%s\n",i,snap[i].address,snap[i].rssi,alias.length()?alias.c_str():snap[i].name,(int)i==sel?" [SELECTED]":"");
   }
+}
+bool ble_picker_active() { return picker != PICK_OFF; }
+static void picker_phase(PickerPhase phase) {
+  picker = phase;
+  picker_since = millis();
+  picker_dirty = true;
+}
+static void picker_close() {
+  picker_phase(PICK_OFF);
+  display_ble_picker_end();
+}
+void ble_picker_start(bool classic, bool scan) {
+  picker_classic = classic;
+  picker_index = 0;
+  if (scan) {
+    if (classic) ble_queue_classic_scan(); else ble_queue_rescan();
+  }
+  picker_phase(scan ? PICK_SCAN : PICK_SELECT);
+  picker_service();
+}
+bool ble_picker_key(uint8_t key) {
+  if (!ble_picker_active()) return false;
+  if (key == 0x29) {
+    if (picker == PICK_CONNECT) ble_queue_disconnect();
+    picker_close();
+    return true;
+  }
+  if (picker == PICK_RESULT && key == 0x28) { picker_close(); return true; }
+  if (picker != PICK_SELECT) return true;
+  int n;
+  portENTER_CRITICAL(&lock);
+  n = picker_classic ? classic_count : device_count;
+  portEXIT_CRITICAL(&lock);
+  if (key == 0x52 || key == 0x51) {
+    if (n > 0) picker_index = (picker_index + n + (key == 0x52 ? -1 : 1)) % n;
+    picker_since = millis();
+    picker_dirty = true;
+  } else if (key == 0x28 && n > 0) {
+    bool ok = picker_classic ? (ble_select_classic(picker_index) && ble_queue_classic_selected()) :
+                               (ble_select_index(picker_index) && ble_queue_connect());
+    if (ok) picker_phase(PICK_CONNECT);
+  }
+  picker_service();
+  return true;
+}
+namespace {
+static void picker_service() {
+  if (picker == PICK_OFF) return;
+  Device d{};
+  char st[32], con[100], aut[100];
+  int n;
+  portENTER_CRITICAL(&lock);
+  n = picker_classic ? classic_count : device_count;
+  if (picker_index >= n) picker_index = 0;
+  if (n) d = picker_classic ? classic_devices[picker_index] : devices[picker_index];
+  snprintf(st,sizeof(st),"%s",picker_classic ? classic_scan_state : state);
+  snprintf(con,sizeof(con),"%s",connection);
+  snprintf(aut,sizeof(aut),"%s",auto_status);
+  portEXIT_CRITICAL(&lock);
+  const char *kind = picker_classic ? "Classic" : "BLE";
+  char text[160];
+  const uint32_t age = millis() - picker_since;
+  if (picker == PICK_SCAN) {
+    if (strstr(st,"complete")) picker_phase(PICK_SELECT);
+    else if (strstr(st,"failed") || strstr(st,"unavailable") || age > 25000 || !f_mux_transport) {
+      picker_phase(PICK_RESULT);
+      // Preserve a useful local failure reason rather than stale connection state.
+      portENTER_CRITICAL(&lock);
+      snprintf(connection,sizeof(connection),"Scan failed / timeout");
+      portEXIT_CRITICAL(&lock);
+      snprintf(con,sizeof(con),"Scan failed / timeout");
+    }
+  }
+  if (picker == PICK_CONNECT) {
+    if (strstr(con,"connected (keyboard") || !strncmp(con,"connected hid",13) ||
+        strstr(con,"failed") || strstr(con,"rejected") || strstr(con,"unsupported") ||
+        !strcmp(con,"disconnected") || strstr(con,"unavailable")) picker_phase(PICK_RESULT);
+    else if (age > 45000) {
+      ble_queue_disconnect();
+      picker_phase(PICK_RESULT);
+      portENTER_CRITICAL(&lock);
+      snprintf(connection,sizeof(connection),"Connect timeout");
+      portEXIT_CRITICAL(&lock);
+      snprintf(con,sizeof(con),"Connect timeout");
+    }
+  }
+  if (picker == PICK_RESULT && millis()-picker_since > 5000) { picker_close(); return; }
+  if (picker == PICK_SELECT && millis()-picker_since > 60000) { picker_close(); return; }
+  switch (picker) {
+    case PICK_SCAN:
+      snprintf(text,sizeof(text),"%s SCAN\nScanning...\nFound: %d\nESC: Cancel",kind,n); break;
+    case PICK_SELECT:
+      if (!n) snprintf(text,sizeof(text),"%s SELECT\nNo devices found\nPair device first\nESC: Exit",kind);
+      else snprintf(text,sizeof(text),"%s SELECT %d/%d\n%.19s\n%.5s\n%s\nRSSI: %d\nUP/DN ENTER ESC",kind,picker_index+1,n,d.name[0]?d.name:"(unnamed)",strlen(d.name)>19?d.name+19:"",d.address,d.rssi);
+      break;
+    case PICK_CONNECT:
+      snprintf(text,sizeof(text),"%s CONNECTING\n%.19s\n%s\nESC: Cancel",kind,d.name,d.address); break;
+    case PICK_RESULT:
+      if (strstr(con,"connected (keyboard") || !strncmp(con,"connected hid",13))
+        snprintf(text,sizeof(text),"%s CONNECTED\n%.19s\n%s\nAuto: %s\nENTER / ESC",kind,d.name,d.address,strstr(aut,"enabled=1")?"ON":strstr(aut,"enabled=0")?"OFF":"?");
+      else snprintf(text,sizeof(text),"%s RESULT\n%.19s\n%.19s\nAuto: %s\nENTER / ESC",kind,con,strlen(con)>19?con+19:"",strstr(aut,"enabled=1")?"ON":strstr(aut,"enabled=0")?"OFF":"?");
+      break;
+    default: return;
+  }
+  uint32_t hash = 2166136261u;
+  for (const char *c=text; *c; ++c) hash=(hash^(uint8_t)*c)*16777619u;
+  if (picker_dirty || hash != picker_hash) {
+    picker_dirty = false;
+    picker_hash = hash;
+    display_ble_picker(text);
+  }
+}
 }
 void ble_setup_web(AsyncWebServer &server) {
   server.on("/ble",HTTP_GET,[](AsyncWebServerRequest *req){

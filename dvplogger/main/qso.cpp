@@ -4176,7 +4176,11 @@ void make_zlogqsodata(char *buf)
   sprintf(buf1,"%d",0);strcat(buf,buf1);strcat(buf,"~"); // 14 new multi flag1 ?  
   sprintf(buf1,"%d",0);strcat(buf,buf1);strcat(buf,"~"); // 15 new multi flag2 ?
   tmp= ja0_contest(plogw->contest_id) ? ja0_points(radio->callsign+2)
-       : ((radio->modetype == LOG_MODETYPE_CW) ? plogw->cw_pts : 1);
+       : ((radio->modetype == LOG_MODETYPE_CW) ? plogw->cw_pts : (plogw->contest_id == ARRL10M_ID ? 2 : 1));
+  {
+    const int pts = january_qso_points(plogw->contest_id, plogw->contest_name+2, radio->modetype, radio->bandid, radio->recv_exch+2);
+    if (pts >= 0) tmp = pts;
+  }
   sprintf(buf1,"%d",tmp);strcat(buf,buf1);strcat(buf,"~"); // 16 points
   strcat(buf,plogw->my_name+2); strcat(buf,"~"); // 17 op name
   strcat(buf,radio->remarks+2); strcat(buf,"~"); // 18 memo

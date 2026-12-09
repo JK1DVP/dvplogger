@@ -76,3 +76,20 @@ After restarting, verify the MAIN firmware version using the version command or 
 CRC32SUMS.txt is provided for verification of the distributed binary files.
 
 Refer to the repository README for detailed firmware installation instructions.
+
+## v0.1.6 Revised Release (2026-12-09)
+
+### Fix for SUBCPU-based MAKEDUPE processing
+
+- Fixed a missing callsign field in the MAKEDUPE
+  acknowledgement packet sent from the SUBCPU to the MAIN CPU.
+- Corrected an issue affecting QSO counts, multiplier counts,
+  and score reconstruction on Mini (HW1) and Wide (HW3)
+  when using the SUBCPU DUPE backend.
+- The MAIN CPU PSRAM-based DUPE backend is not affected
+  by this packet format issue.
+- Users who installed the initial v0.1.6 release should
+  download the revised release and update both the MAIN CPU
+  and SUBCPU firmware.
+- Existing settings and QSO logs can be retained.
+

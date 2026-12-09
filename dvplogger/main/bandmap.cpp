@@ -701,6 +701,28 @@ void bandmap_dupe_rebuild_begin() {
                     (unsigned)plogw->mask, queued, count_bandmap_spots());
 }
 
+// Only run after a new multiplier or rebuild, never during OLED rendering.
+void bandmap_arrl10m_refresh_multi(int worked_multi) {
+  if (plogw->contest_id != ARRL10M_ID) return;
+  struct bandmap *bm = &bandmap[ARRL10M_BAND - 1];
+  for (int i = 0; i < bm->nentry; ++i) {
+    struct bandmap_entry *entry = bm->entry + i;
+    if (!entry->station[0] || entry->mode >= NMODEID) continue;
+    if (worked_multi >= 0) {
+      if (entry->arrl10m_multi_idx == worked_multi) entry->flag &= ~BANDMAP_ENTRY_FLAG_NEWMULTI;
+      continue;
+    }
+    // Previously received regional exchanges can be retained; DX spots
+    // without an exchange can be classified once here after MAKEDUPE.
+    if (entry->arrl10m_multi_idx < 0)
+      entry->arrl10m_multi_idx = arrl10m_multi(nullptr, entry->station, ARRL10M_BAND, modetype[entry->mode], true);
+    entry->flag &= ~BANDMAP_ENTRY_FLAG_NEWMULTI;
+    if (entry->arrl10m_multi_idx >= 0 && !multi_worked_get(&multi_list, ARRL10M_BAND - 1, entry->arrl10m_multi_idx))
+      entry->flag |= BANDMAP_ENTRY_FLAG_NEWMULTI;
+  }
+  bandmap_disp.f_update = 1;
+}
+
 void bandmap_dupe_rebuild_end() {
   bandmap_dupe_rebuild_hold = false;
   console->printf("[BANDMAP-DUPE] RECHECK-READY cid=%u mask=0x%02X pending=%u spots=%u elapsed_ms=%lu hold=0\n",
@@ -922,6 +944,7 @@ void pick_onfreq_station() {
 void init_bandmap_entry(struct bandmap_entry *p) {
   p->station[0] = '\0';
   p->mode = 0;
+  p->arrl10m_multi_idx = -1;
   p->time = 0;
   p->receive_order = 0;
   p->type = 0;
@@ -1149,6 +1172,13 @@ void set_info_bandmap(int bandid, char *stn, int modeid, unsigned int ifreq, cha
   //  entry->time = rtctime.unixtime();  // current time for removing the entry in clean_bandmap();
   stamp_bandmap_entry(entry);  // reception time and within-second order
   entry->mode = modeid;
+  entry->arrl10m_multi_idx = -1;
+  if (plogw->contest_id == ARRL10M_ID && modeid >= 0 && modeid < NMODEID) {
+    entry->arrl10m_multi_idx = arrl10m_multi(nullptr, stn, bandid, modetype[modeid], true);
+    entry->flag &= ~BANDMAP_ENTRY_FLAG_NEWMULTI;
+    if (entry->arrl10m_multi_idx >= 0 && !multi_worked_get(&multi_list, bandid-1, entry->arrl10m_multi_idx))
+      entry->flag |= BANDMAP_ENTRY_FLAG_NEWMULTI;
+  }
   // temporally commented out
   entry->type = 2;
   if (!plogw->f_console_emu) {

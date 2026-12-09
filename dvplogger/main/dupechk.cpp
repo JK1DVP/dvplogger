@@ -1250,7 +1250,7 @@ void process_dupechk_partial_response_maincpu(char *s) {
             strncpy(radio->recv_exch + 2, e->exch, LEN_EXCH);
             radio->recv_exch[LEN_EXCH + 2] = '\0';
             radio->recv_exch[1] = strlen(radio->recv_exch + 2);
-            radio->multi = multi_check(radio->recv_exch + 2, radio->bandid);
+            radio->multi = multi_check_qso(radio->recv_exch+2,radio->callsign+2,radio->bandid,radio->modetype);
             break;
           }
         }
