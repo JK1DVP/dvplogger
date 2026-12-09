@@ -100,6 +100,7 @@ static void change_focused_radio_manual(int new_focus)
   struct radio *radio = &radio_list[new_focus];
   if (radio->bandid > 0) {
     radio->bandid_bandmap = radio->bandid;
+    radio->mouse_bandmap_after_qsy = false;
   }
 
   bandmap_disp.f_update = 1;
@@ -507,9 +508,302 @@ static void clear_current_edit_field(struct radio *radio) {
   }
 }
 
+
+// RIG browsing keeps the committed rig_name untouched (settings save uses it).
+namespace {
+int rig_pick_index = -1;
+struct radio *rig_pick_owner = nullptr;
+void rig_pick_cancel() { rig_pick_index = -1; rig_pick_owner = nullptr; }
+void rig_pick_step(struct radio *radio, int direction) {
+  int start = rig_pick_owner == radio && rig_pick_index >= 0
+      ? rig_pick_index : radio->rig_spec_idx;
+  if (start < 0 || start >= N_RIG) start = direction > 0 ? N_RIG-1 : 0;
+  for (int k=1; k<=N_RIG; ++k) {
+    int i=(start+direction*k+N_RIG)%N_RIG;
+    if (!rig_spec[i].name[0]) continue;
+    rig_pick_owner=radio; rig_pick_index=i;
+    int count=0, ordinal=0;
+    for (int j=0;j<N_RIG;++j) if (rig_spec[j].name[0]) {
+      ++count; if (j==i) ordinal=count;
+    }
+    snprintf(dp->lcdbuf,sizeof(dp->lcdbuf),
+        "RIG SELECT %d/%d\n%.19s\nCAT:%d Port:%d\nUP/DN ENTER ESC\nNot applied",
+        ordinal,count,rig_spec[i].name,rig_spec[i].cat_type,rig_spec[i].civport_num);
+    upd_display_info_flash(dp->lcdbuf);
+    request_display_update_on_demand();
+    return;
+  }
+}
+bool rig_pick_commit(struct radio *radio) {
+  if (rig_pick_owner != radio || rig_pick_index < 0) return false;
+  const int i=rig_pick_index;
+  if (!rig_spec[i].name[0]) { rig_pick_cancel(); return true; }
+  for (int j=0;j<N_RADIO;++j) if (radio_list[j].ptt || radio_list[j].ptt_stat) {
+    upd_display_info_flash("RIG change\nTX active\nTry again in RX"); return true;
+  }
+  if (check_rig_conflict(radio->rig_idx,&rig_spec[i]) != -1) {
+    upd_display_info_flash("RIG conflict\nChoose another"); return true;
+  }
+  rig_pick_cancel();
+  if (radio->rig_spec_idx != i) { radio->rig_spec_idx=i; select_rig(radio); }
+  strlcpy(radio->rig_name+2,rig_spec[i].name,LEN_RIG_NAME+1);
+  radio->rig_name[1]=0;
+  request_display_update_on_demand();
+  request_bandmap_update_on_demand();
+  upd_display_info_flash("RIG selected");
+  return true;
+}
+void rst_pick_step(struct radio *radio,int direction) {
+  char *buf=radio->ptr_curr==2 ? radio->sent_rst : radio->recv_rst;
+  char *text=buf+2;
+  if (strlen(text)<2 || text[1]<'1' || text[1]>'9') return;
+  int n=text[1]-'0'+direction*2;
+  if (n<1) n=1;
+  if (n>9) n=9;
+  text[1]=char('0'+n); buf[1]=1;
+  request_display_update_on_demand();
+}
+void power_pick_show() {
+  char *buf=plogw->power_code;
+  int i=(uint8_t)buf[1];
+  if (i>=LEN_POWER_WINDOW) i=LEN_POWER_WINDOW-1;
+  const size_t n=strlen(buf+2);
+  const char c=i<(int)n ? buf[2+i] : n ? buf[1+n] : 'M';
+  static const char * const bands[]={"1.8 MHz","3.5 MHz","7 MHz","14 MHz","21 MHz","28 MHz","50 MHz","144 MHz","430 MHz","1.2 GHz","2.4 GHz","5.6 GHz","10 GHz"};
+  snprintf(dp->lcdbuf,sizeof(dp->lcdbuf),"POWER CODE\nBand: %s\nPower: %c\nP L M H\nUP/DN Change",bands[i],c);
+  upd_display_info_flash(dp->lcdbuf);
+}
+void power_pick_step(int direction) {
+  char *buf=plogw->power_code;
+  int i=(uint8_t)buf[1];
+  if (i>=LEN_POWER_WINDOW) i=LEN_POWER_WINDOW-1;
+  buf[1]=i;
+  size_t n=strlen(buf+2);
+  const char fill=n ? buf[1+n] : 'M';
+  if (n<=(size_t)i) { while(n<=(size_t)i) buf[2+n++]=fill; buf[2+n]=0; }
+  const char *codes="PLMH";
+  const char *at=strchr(codes,buf[2+i]);
+  int v=at && *at ? int(at-codes) : 2;
+  v+=direction;
+  if (v<0) v=0;
+  if (v>3) v=3;
+  buf[2+i]=codes[v];
+  power_pick_show(); request_display_update_on_demand();
+}
+}
+const char *rig_picker_display_name(const struct radio *radio) {
+  if (radio==rig_pick_owner && rig_pick_index>=0 && radio->ptr_curr==20)
+    return rig_spec[rig_pick_index].name;
+  return radio->rig_name+2;
+}
+
+// Contest picker: draft only. Neither browsing nor SD enumeration calls
+// set_contest_id(), starts an MD load, saves settings or rebuilds DUPE.
+namespace {
+constexpr int CONTEST_PICK_USER_MAX = 64;
+struct ContestPicker {
+  char users[CONTEST_PICK_USER_MAX][LEN_CONTEST_NAME + 1];
+  char original[sizeof(plogw->contest_entry) - 2];
+  char expected[sizeof(plogw->contest_entry) - 2];
+  char preset_prefix[48];
+  size_t preset_len = 0;
+  int count = 0, index = -1, direction = 1;
+  int owner = -1;
+  bool active = false, truncated = false, preset_skip = false;
+  enum Phase { Idle, OpenDir, ReadDir, OpenPresets, ReadPresets, Ready } phase = Idle;
+  File file;
+};
+ContestPicker contest_pick;
+
+void contest_pick_close() {
+  if (contest_pick.file) contest_pick.file.close();
+  contest_pick.active = false;
+  contest_pick.phase = ContestPicker::Idle;
+}
+void contest_pick_set_entry(const char *s, size_t cursor) {
+  strlcpy(plogw->contest_entry + 2, s, sizeof(plogw->contest_entry)-2);
+  const size_t n = strlen(plogw->contest_entry + 2);
+  plogw->contest_entry[1] = cursor < n ? cursor : n;
+  request_display_update_on_demand();
+}
+bool contest_pick_cancel() {
+  if (!contest_pick.active) return false;
+  // Never restore a stale draft over an external contest change.
+  if (strcmp(plogw->contest_entry+2, contest_pick.expected)==0)
+    contest_pick_set_entry(contest_pick.original, 0);
+  contest_pick_close();
+  upd_display_info_flash("Contest selection\ncancelled");
+  return true;
+}
+void contest_pick_add_user(const char *name) {
+  char canonical[LEN_CONTEST_NAME+1];
+  if (!canonicalize_user_md_contest_name(name,canonical,sizeof(canonical))) return;
+  for (int i=0;i<contest_pick.count;++i)
+    if (!strcasecmp(contest_pick.users[i],canonical)) return;
+  if (contest_pick.count==CONTEST_PICK_USER_MAX) { contest_pick.truncated=true; return; }
+  strlcpy(contest_pick.users[contest_pick.count++],canonical,sizeof(canonical));
+}
+void contest_pick_add_basename(const char *base, size_t n) {
+  if (!n || n>LEN_CONTEST_NAME-4) return;
+  char name[LEN_CONTEST_NAME+1];
+  memcpy(name,"User",4);
+  memcpy(name+4,base,n);
+  name[n+4]='\0';
+  contest_pick_add_user(name);
+}
+void contest_pick_add_file(const char *path) {
+  if (!path) return;
+  const char *base=strrchr(path,'/');
+  base=base?base+1:path;
+  const size_t n=strlen(base);
+  if (n>3 && !strcasecmp(base+n-3,".MD"))
+    contest_pick_add_basename(base,n-3);
+}
+void contest_pick_preset_line() {
+  contest_pick.preset_prefix[contest_pick.preset_len]='\0';
+  char *s=contest_pick.preset_prefix;
+  if (!strncasecmp(s,"User",4)) {
+    // Only actual preset rows (first field followed by a TAB).
+    if (contest_pick.preset_skip) contest_pick_add_user(s);
+  } else if (!strncmp(s,"#USER_SLOT",10)) {
+    char *eq=strchr(s,'=');
+    if (eq) {
+      char *base=eq+1;
+      while (*base==' ' || *base=='\t') ++base;
+      size_t n=strlen(base);
+      while(n && (base[n-1]==' ' || base[n-1]=='\r')) --n;
+      contest_pick_add_basename(base,n);
+    }
+  }
+  contest_pick.preset_len=0;
+  contest_pick.preset_skip=false;
+}
+int contest_pick_total() { return contest_definition_count()+contest_pick.count; }
+const char *contest_pick_name(int i) {
+  const int n=contest_definition_count();
+  return i<n ? contest_definition_name(i) : contest_pick.users[i-n];
+}
+void contest_pick_show() {
+  const char *name=contest_pick_name(contest_pick.index);
+  // Keep the entire suffix including the comma verbatim; only MAIN changes.
+  const char *suffix=strchr(contest_pick.original,',');
+  char draft[sizeof(plogw->contest_entry)-2];
+  const int len=snprintf(draft,sizeof(draft),"%s%s",name,suffix?suffix:"");
+  if (len<0 || size_t(len)>=sizeof(draft) || len>plogw->contest_entry[0]) {
+    upd_display_info_flash("Contest name too long\nEdit MAIN,SUB");
+    return;
+  }
+  strlcpy(contest_pick.expected,draft,sizeof(contest_pick.expected));
+  contest_pick_set_entry(draft,0);
+  const bool user=contest_pick.index>=contest_definition_count();
+  char detail[40];
+  if (user) snprintf(detail,sizeof(detail),"User Contest");
+  else snprintf(detail,sizeof(detail),"C/P DUPE:%s(def)",
+       contest_definition_mask(contest_pick.index)==CW_PH_DUPE_OK?"OK":"NG");
+  snprintf(dp->lcdbuf,sizeof(dp->lcdbuf),
+           "Contest %d/%d%s\n%s\n%s\n%s%.20s\nUP/DN ENTER ESC\nNot applied",
+           contest_pick.index+1,contest_pick_total(),contest_pick.truncated?"+":"",name,detail,
+           suffix?"SUB:":"Now:",suffix?suffix+1:plogw->contest_name+2);
+  upd_display_info_flash(dp->lcdbuf);
+}
+void contest_pick_advance(int direction) {
+  const int n=contest_pick_total();
+  if (!n) { contest_pick_close(); return; }
+  if (contest_pick.index<0) contest_pick.index=direction>0?0:n-1;
+  else contest_pick.index=(contest_pick.index+direction+n)%n;
+  contest_pick_show();
+}
+void contest_pick_ready() {
+  // Preserve built-in definition-table order; User entries sorted.
+  for (int i=1;i<contest_pick.count;++i) {
+    char name[LEN_CONTEST_NAME+1];
+    memcpy(name,contest_pick.users[i],sizeof(name));
+    int j=i;
+    while(j>0 && strcasecmp(contest_pick.users[j-1],name)>0) {
+      memcpy(contest_pick.users[j],contest_pick.users[j-1],sizeof(name)); --j;
+    }
+    memcpy(contest_pick.users[j],name,sizeof(name));
+  }
+  const char *comma=strchr(contest_pick.original,',');
+  const size_t len=comma?size_t(comma-contest_pick.original):strlen(contest_pick.original);
+  contest_pick.index=-1;
+  for(int i=0;i<contest_pick_total();++i) {
+    const char *name=contest_pick_name(i);
+    if(strlen(name)==len && !strncasecmp(name,contest_pick.original,len)) {contest_pick.index=i;break;}
+  }
+  contest_pick.phase=ContestPicker::Ready;
+  contest_pick_advance(contest_pick.direction);
+}
+void contest_pick_step(int direction) {
+  if (contest_pick.active && (contest_pick.owner!=so2r.focused_radio() ||
+      strcmp(plogw->contest_entry+2,contest_pick.expected))) contest_pick_close();
+  if (contest_pick.active) {
+    if(contest_pick.phase==ContestPicker::Ready) contest_pick_advance(direction);
+    return;
+  }
+  contest_pick.active=true;
+  contest_pick.owner=so2r.focused_radio();
+  contest_pick.count=0;
+  contest_pick.truncated=false;
+  contest_pick.preset_len=0;
+  contest_pick.preset_skip=false;
+  contest_pick.direction=direction;
+  strlcpy(contest_pick.original,plogw->contest_entry+2,sizeof(contest_pick.original));
+  strlcpy(contest_pick.expected,contest_pick.original,sizeof(contest_pick.expected));
+  contest_pick.phase=ContestPicker::OpenDir;
+  upd_display_info_flash("Contest list...\nReading SD\nESC:Cancel");
+}
+}
+
+// Read at most one directory entry or 128 preset bytes per main-loop pass.
+void contest_pick_service() {
+  if (rig_pick_owner && (rig_pick_owner != so2r.radio_selected() || rig_pick_owner->ptr_curr != 20)) rig_pick_cancel();
+  if (!contest_pick.active) return;
+  if (so2r.focused_radio()!=contest_pick.owner || so2r.radio_selected()->ptr_curr!=40) {
+    contest_pick_cancel(); return;
+  }
+  if (strcmp(plogw->contest_entry+2,contest_pick.expected)) { contest_pick_close(); return; }
+  switch(contest_pick.phase) {
+  case ContestPicker::OpenDir:
+    contest_pick.file=SD.open("/");
+    if (contest_pick.file && contest_pick.file.isDirectory()) contest_pick.phase=ContestPicker::ReadDir;
+    else { if(contest_pick.file) contest_pick.file.close(); contest_pick.phase=ContestPicker::OpenPresets; }
+    break;
+  case ContestPicker::ReadDir: {
+    File f=contest_pick.file.openNextFile();
+    if (!f) { contest_pick.file.close(); contest_pick.phase=ContestPicker::OpenPresets; break; }
+    if (!f.isDirectory()) contest_pick_add_file(f.name());
+    f.close();
+    break;
+  }
+  case ContestPicker::OpenPresets:
+    contest_pick.file=SD.open("/CONTEST.TXT",FILE_READ);
+    if (contest_pick.file) contest_pick.phase=ContestPicker::ReadPresets;
+    else contest_pick_ready();
+    break;
+  case ContestPicker::ReadPresets:
+    for (int i=0;i<128;++i) {
+      int c=contest_pick.file.read();
+      if(c<0) {
+        contest_pick_preset_line(); contest_pick.file.close(); contest_pick_ready(); break;
+      }
+      if(c=='\n') contest_pick_preset_line();
+      else if(c=='\t') contest_pick.preset_skip=true;
+      else if(!contest_pick.preset_skip && c!='\r') {
+        if(contest_pick.preset_len+1<sizeof(contest_pick.preset_prefix))
+          contest_pick.preset_prefix[contest_pick.preset_len++]=char(c);
+        else contest_pick.preset_skip=true;
+      }
+    }
+    break;
+  default: break;
+  }
+}
+
 void on_key_down(MODIFIERKEYS modkey, uint8_t key, uint8_t c) {
 
-if (key == 0x1f) {
+const bool wifi_password_entry = so2r.radio_selected()->ptr_curr == 26;
+if (!wifi_password_entry && key == 0x1f) {
   plogw->ostream->printf(
       "KEY2 rawmod=%02X ctrl=%d shift=%d alt=%d caps=%d\n",
       *((uint8_t *)&modkey),
@@ -521,7 +815,7 @@ if (key == 0x1f) {
   
   plogw->count_autopoweroff=0; // reset auto powerdown counter
   //  verbose=1;
-  if (verbose & 1) {
+  if (!wifi_password_entry && (verbose & 1)) {
     plogw->ostream->print("Key=<");
     PrintHex<uint8_t>(key, 0x80);
     plogw->ostream->print(">c=");
@@ -532,7 +826,7 @@ if (key == 0x1f) {
     plogw->ostream->print("f_caps:");
     plogw->ostream->println(f_capslock);
   }
-  if (f_printkey) {
+  if (!wifi_password_entry && f_printkey) {
     sprintf(dp->lcdbuf,"on key down\nKey %d\nc %c <%02x>\ncaps %d\n",
 	    key,c,c,f_capslock);
     upd_display_info_flash(dp->lcdbuf);
@@ -549,10 +843,72 @@ if (key == 0x1f) {
   struct radio *radio;
   radio = so2r.radio_selected();
 
+  if (!modkey_ctrl(modkey) && !modkey_alt(modkey) && !modkey_shift(modkey)) {
+    if (key==0x51 || key==0x52) {
+      const int direction=key==0x52 ? 1 : -1;
+      if (radio->ptr_curr==2 || radio->ptr_curr==3) { rst_pick_step(radio,direction); return; }
+      if (radio->ptr_curr==24) { power_pick_step(direction); return; }
+      if (radio->ptr_curr==20) { rig_pick_step(radio,-direction); return; }
+    }
+    if (radio->ptr_curr==24 && (key==0x4f || key==0x50)) {
+      // Navigate all thirteen band positions, even when the legacy string is short.
+      int i=(uint8_t)plogw->power_code[1]+(key==0x4f?1:-1);
+      if (i<0) i=0;
+      if (i>=LEN_POWER_WINDOW) i=LEN_POWER_WINDOW-1;
+      // Preserve the existing fallback code for previously implicit bands.
+      char *b=plogw->power_code; size_t n=strlen(b+2);
+      const char fill=n ? b[1+n] : 'M';
+      if(n<=(size_t)i) { while(n<=(size_t)i)b[2+n++]=fill; b[2+n]=0; }
+      b[1]=i; power_pick_show(); request_display_update_on_demand(); return;
+    }
+    if (radio->ptr_curr==20 && rig_pick_owner==radio) {
+      if (key==0x28) { process_enter(0); return; }
+      if (key==0x29) { rig_pick_cancel(); request_display_update_on_demand(); request_bandmap_update_on_demand(); return; }
+      if (key==0x2b || isPrintable(c) || key==0x2a || key==0x4c || key==0x4f || key==0x50) rig_pick_cancel();
+    }
+  }
+
+  if (radio->ptr_curr == 40 && !modkey_ctrl(modkey) && !modkey_alt(modkey)) {
+    if (key == 0x51 || key == 0x52) {
+      contest_pick_step(key == 0x52 ? -1 : 1);
+      return;
+    }
+    if (key == 0x29 && contest_pick_cancel()) return;
+    if (key == 0x2b) {
+      contest_pick_cancel();
+      switch_logw_entry(modkey_shift(modkey) ? 1 : 0);
+      return;
+    }
+    if (key == 0x28) { process_enter(0); return; }
+    if (isPrintable(c) || key == 0x2a || key == 0x4c || key == 0x4f || key == 0x50) {
+      contest_pick_close();
+      logw_handler(key, (key == 0x2a || key == 0x4c || key == 0x4f || key == 0x50) ? 0 : c);
+      return;
+    }
+  }
+
+  if ((radio->ptr_curr == 25 || radio->ptr_curr == 26) &&
+      !modkey_ctrl(modkey) && !modkey_alt(modkey)) {
+    if (key == 0x2b) { // Tab / Shift+Tab always navigate settings, even in keyer mode.
+      switch_logw_entry(modkey_shift(modkey) ? 1 : 0);
+      return;
+    }
+    if (radio->ptr_curr == 25 && (key == 0x51 || key == 0x52)) {
+      wifi_select_step(key == 0x52 ? -1 : 1);
+      return;
+    }
+    if (key != 0x28 && key != 0x29 && key != 0x2b &&
+        (isPrintable(c) || key == 0x2a || key == 0x4c || key == 0x4f || key == 0x50)) {
+      logw_handler(key, (key == 0x2a || key == 0x4c || key == 0x4f || key == 0x50) ? 0 : c);
+      return;
+    }
+  }
+
   // Alternate contests with Alt-Shift-C.  Handle this before the general
   // Shift and Alt dispatchers so neither consumes the chord first.
   if (modkey_shift(modkey) && modkey_alt(modkey) &&
       !modkey_ctrl(modkey) && key == 0x06) {
+    contest_pick_close();
     alternate_contest();
     return;
   }
@@ -1521,6 +1877,7 @@ if (key == 0x1f) {
 	break;
       case 0x1f:  // Ctrl-2: advance contest
         if (!modkey_shift(modkey)) {
+          contest_pick_close();
           // Advance to the next registered contest.
           plogw->contest_id++;
           if (plogw->contest_id >= N_CONTEST) plogw->contest_id = 0;
@@ -1672,6 +2029,12 @@ if (key == 0x1f) {
 
     case 0x29: { // ESC cancel messaging
       if (verbose & 1) plogw->ostream->print("(ESC)");
+      if (radio->ptr_curr == 25) wifi_select_cancel();
+      if (radio->ptr_curr == 26) {
+        wifi_cancel_password();
+        radio->ptr_curr = 25;
+        request_display_update_on_demand();
+      }
       const bool was_altcq = (so2r.sequence_mode() == SO2R::SO2R_ALTCQ ||
                               so2r.altcq_paused());
       so2r.cancel_msg_tx();
@@ -2082,21 +2445,10 @@ void set_contest_from_name()
       }
       return;
     }
-    // A single contest replaces any previous explicit Main/Sub definition.
-    strlcpy(plogw->contest_name + 2, entered,
-            sizeof(plogw->contest_name) - 2);
-    if (is_user_md_contest_name(plogw->contest_name + 2)) {
-      // Route User MD contests through the same contest-selection path as
-      // built-in contests.  set_contest_id() records the current contest as
-      // previous before switching, so ordinary selection establishes the
-      // current/previous pair used by contest alternate and dual-contest QSO.
-      plogw->contest_id = USER_MD_CONTEST_ID;
-      set_contest_id();
-      contest_commit_single_mode();
+    if (!select_contest_single(entered)) {
+      upd_display_info_flash("Contest not found\nor MD missing/busy");
       return;
     }
-    search_contest_id_from_name() ;
-    contest_commit_single_mode();
     switch(plogw->multi_type) {
     case MULTI_TYPE_NORMAL:      sprintf(buf,"NORMAL"); break;
     case MULTI_TYPE_CQWW:        sprintf(buf,"NORMAL/CQWW"); break;      
@@ -2308,6 +2660,30 @@ void process_enter(int option) {
   //        1: with SHIFT 
   struct radio *radio;
   radio = so2r.radio_selected();
+  if (radio->ptr_curr==20 && rig_pick_commit(radio)) return;
+  if (radio->ptr_curr==24) { save_settings(""); power_pick_show(); return; }
+  // Contest Enter is a settings operation, not ESM or a transmit action.
+  if (radio->ptr_curr == 40) {
+    if (contest_pick.active && contest_pick.phase != ContestPicker::Ready) {
+      upd_display_info_flash("Contest list...\nReading SD\nESC:Cancel");
+      return;
+    }
+    contest_pick_close();
+    set_contest_from_name();
+    request_display_update_on_demand();
+    return;
+  }
+  // Wi-Fi settings are independent of QSO/TX sequence state.
+  if (radio->ptr_curr == 25) {
+    if (wifi_select_enter()) radio->ptr_curr = 26;
+    request_display_update_on_demand();
+    return;
+  }
+  if (radio->ptr_curr == 26) {
+    if (multiwifi_addap(plogw->wifi_ssid+2, plogw->wifi_passwd+2)) radio->ptr_curr = 25;
+    request_display_update_on_demand();
+    return;
+  }
   so2r.set_default_sequence_mode(); // set appropriate operating mode
   so2r.qso_process_radio(so2r.focused_radio());// set qso_process_radio to the focused
 
@@ -2337,9 +2713,8 @@ void process_enter(int option) {
     if ((radio->ptr_curr == 5) ||
         (radio->ptr_curr >= 10 && radio->ptr_curr < 10 + N_CWMSG) ||
         (radio->ptr_curr >= 30 && radio->ptr_curr < 30 + N_CWMSG)) {
-      if (plogw->contest_id != 0 && plogw->contest_name[2] != '\0')
-        save_contest_runtime_preset(plogw->contest_name + 2);
-      save_settings("");
+      if (!save_selected_contest_messages())
+        upd_display_info_flash("Contest save failed");
     }
     break;
   case 1: { // number entry
@@ -2670,12 +3045,6 @@ void process_enter(int option) {
     send_cluster2_cmd();
     upd_display();
     break;
-  case 25:  // wifi_ssid
-    multiwifi_addap(plogw->wifi_ssid+2,plogw->wifi_passwd+2);
-    break;
-  case 26:  // wifi_passwd
-    multiwifi_addap(plogw->wifi_ssid+2,plogw->wifi_passwd+2);    
-    break;
   case 27: { // rig_spec_str -> set spec to the rig
     sprintf(dp->lcdbuf, "modifying rig_spec... ");
     upd_display_info_flash(dp->lcdbuf);
@@ -2734,9 +3103,6 @@ void process_enter(int option) {
     info_disp.timer = 3000;
     break;
   }
-  case 40: // contest_name
-    set_contest_from_name();
-    break;
     
   case 0:  // callsign entry
     // コールサイン入力前でS&Pの際onfreq の局があったらコールサインを取り込み。
@@ -4141,6 +4507,7 @@ int ptr_curr_req_nospace(struct radio *radio) {
       && (radio->ptr_curr != 29)
       && (radio->ptr_curr != 9)
       && (radio->ptr_curr != 25)
+      && (radio->ptr_curr != 26)
       ) {
     // JCC and Wi-Fi SSID allow space
     return 1;
@@ -4180,6 +4547,10 @@ void logw_handler(char key, char c)
 
   struct radio *radio;
   radio = so2r.radio_selected();
+  if (radio->ptr_curr == 25) {
+    wifi_select_finish_edit();
+    if (c || key == CHR_BS || key == CHR_DEL) clear_buf(plogw->wifi_passwd);
+  }
   if (radio->ptr_curr == 0) {
     // If Enter/ESM temporarily selected one item from CALLSTACK but the
     // operator comes back to edit CALL before a QSO is committed, collapse
@@ -4456,6 +4827,7 @@ void 	check_call_show_dx_entity_info(struct radio *radio) {
 
 // switch from a entry to the other with TAB or SPC
 void switch_logw_entry(int option) {
+  rig_pick_cancel();
   struct radio *radio;
   radio = so2r.radio_selected();
   switch (option) {
@@ -4798,6 +5170,7 @@ namespace {
 struct MouseInput { uint32_t ms; uint16_t seq; uint8_t source, buttons; int16_t dx, dy; };
 QueueHandle_t mouse_queue = nullptr;
 volatile bool mouse_enabled = false;
+bool mouse_single_qsy = true;
 volatile bool mouse_overflow = false;
 unsigned mouse_count = 0, mouse_lost = 0;
 int mouse_step = 40, mouse_fast = 80;
@@ -4822,8 +5195,15 @@ bool valid_mouse_band(int b) { return b>=1 && b<=16 && b<=N_BAND; }
 void mouse_radio() {
   int other=so2r.focused_radio()==0?1:0;
   if (!radio_list[other].enabled) return;
+  const int before = so2r.focused_radio();
   change_focused_radio_manual(other);
-  console->printf("MOUSE: RADIO %d\n",other+1);
+  // A new swipe must not inherit the previous gesture's axis or done flag.
+  for (auto &g : gs) {
+    g.pending = false;
+    reset_motion(g);
+    g.last_entry = 0;
+  }
+  console->printf("MOUSE: RADIO %d -> %d\n",before+1,other+1);
 }
 void mouse_bank() {
   struct radio *r=so2r.radio_selected();
@@ -4852,9 +5232,15 @@ void mouse_band_swap() {
   int a=radio_list[0].bandid,b=radio_list[1].bandid;
   if (!radio_list[0].enabled || !radio_list[1].enabled || !valid_mouse_band(a) || !valid_mouse_band(b) || a==b) return;
   struct radio *r=so2r.radio_selected();
-  r->bandid_bandmap=mouse_band()==a?b:a;
+  const int focus = so2r.focused_radio();
+  const int before = mouse_band();
+  r->bandid_bandmap = before==a ? b : a;
+  // A CAT confirmation for a QSY already in flight must not undo this swipe.
+  r->mouse_bandmap_after_qsy = r->f_freqchange_pending != 0;
+  bandmap_disp.f_update = 1;
   upd_display_bandmap();
-  console->printf("MOUSE: BANDMAP BAND %d\n",r->bandid_bandmap);
+  console->printf("MOUSE: BANDMAP %d -> %d (RADIO=%d -> %d)\n",
+                  before,r->bandid_bandmap,focus+1,so2r.focused_radio()+1);
 }
 void mouse_qsy() {
   int b=mouse_band(); if (!valid_mouse_band(b)) return;
@@ -4863,17 +5249,22 @@ void mouse_qsy() {
   if (!bandmap_disp.on_cursor_station[0] || freq2bandid(bandmap_disp.on_cursor_freq)!=b) return;
   int target=find_appropriate_radio(b);
   if (target<0 || target>1 || radio_list[target].bandid!=b || radio_list[target].f_freqchange_pending || radio_list[target].f_modechange_pending) return;
-  pick_entry_bandmap(); upd_display(); upd_display_bandmap();
+  pick_entry_bandmap();
   console->println("MOUSE: BANDMAP PICK");
 }
 void mouse_report(Gesture &g,const MouseInput &r,uint32_t now) {
   if (g.seq_valid && uint16_t(g.seq+1)!=r.seq) { g=Gesture(); ++mouse_lost; }
   g.seq=r.seq; g.seq_valid=true;
   if (!g.armed) { if (r.buttons) return; g.armed=true; }
-  // Cancel pending single click before processing another gesture.
-  if (g.pending && r.ms-g.click_source_ms>300 && !(g.buttons&1)) { g.pending=false; mouse_radio(); }
+  // Motion wins over an unresolved click. Never execute a delayed spot
+  // selection from the first report of a swipe (even after the click timeout).
+  const bool movement = r.dx || r.dy;
+  if (movement) for (auto &state : gs) state.pending = false;
+  if (g.pending && !movement && r.ms-g.click_source_ms>300 && !(g.buttons&1)) {
+    g.pending=false; if (mouse_single_qsy) mouse_qsy();
+  }
   uint8_t down=r.buttons & ~g.buttons, up=g.buttons & ~r.buttons;
-  if (down&1) { g.moved=false; }
+  if (down&1) { g.moved=false; reset_motion(g); g.last_entry=0; }
   if (down&2) { g.right=true; g.right_start=r.ms; g.moved=false; g.pending=false; }
   if ((r.buttons&3)==3) { g.right=false; g.pending=false; g.moved=true; }
   if (r.dx || r.dy) {
@@ -4918,15 +5309,20 @@ void mouse_report(Gesture &g,const MouseInput &r,uint32_t now) {
     }
   }
   if ((up&1) && !g.moved && !(r.buttons&2)) {
-    if (g.pending && r.ms-g.click_source_ms<=300) { g.pending=false; mouse_qsy(); }
+    if (g.pending && r.ms-g.click_source_ms<=300) { g.pending=false; mouse_radio(); }
     else { g.pending=true; g.last_click=now; g.click_source_ms=r.ms; }
   }
   if ((up&2) && g.right) { if (!g.moved) { if (r.ms-g.right_start>=500) mouse_bank(); else mouse_phone(); } g.right=false; }
   if ((up&4) && !(r.buttons&3) && !(g.buttons&3)) { g.pending=false; mouse_bank(); }
+  // End a button gesture independently of unpressed movement gestures.
+  if (up) { reset_motion(g); g.last_entry=0; }
   g.buttons=r.buttons;
 }
 }
-void mouse_input_init() { mouse_queue=xQueueCreate(96,sizeof(MouseInput)); }
+void mouse_input_init() {
+  mouse_queue=xQueueCreate(96,sizeof(MouseInput));
+  mouse_enabled=mouse_queue!=nullptr;
+}
 void mouse_input_push(uint8_t source,uint16_t seq,uint32_t ms,uint8_t buttons,int dx,int dy) {
   if (!mouse_queue || !mouse_enabled) return;
   MouseInput r={ms,seq,source,buttons,(int16_t)dx,(int16_t)dy};
@@ -4946,7 +5342,7 @@ void mouse_input_poll() {
     ++mouse_count; mouse_report(gs[r.source-1],r,millis());
   }
   if (uxQueueMessagesWaiting(mouse_queue)==0) for (auto &g:gs) {
-    if (g.pending && !(g.buttons&1) && millis()-g.last_click>300) { g.pending=false; mouse_radio(); }
+    if (g.pending && !(g.buttons&1) && millis()-g.last_click>300) { g.pending=false; if (mouse_single_qsy) mouse_qsy(); }
   }
 }
 void mouse_input_command(const char *cmd,Stream *out) {
@@ -4954,10 +5350,13 @@ void mouse_input_command(const char *cmd,Stream *out) {
     mouse_enabled=false; if (mouse_queue) xQueueReset(mouse_queue); reset_mouse(); mouse_enabled=mouse_queue!=nullptr;
   } else if (!strcmp(cmd,"mouse 0") || !strcmp(cmd,"mouse enable 0")) {
     mouse_enabled=false; if (mouse_queue) xQueueReset(mouse_queue); reset_mouse();
+  } else if (!strcmp(cmd,"mouse single 0") || !strcmp(cmd,"mouse single 1")) {
+    mouse_single_qsy=cmd[13]=='1';
+    reset_mouse();
   } else if (!strncmp(cmd,"mouse sensitivity ",18)) {
     int n=atoi(cmd+18); if (n>=5 && n<=500) mouse_step=n;
   } else if (!strncmp(cmd,"mouse fast ",11)) {
     int n=atoi(cmd+11); if (n>=20 && n<=500) mouse_fast=n;
   }
-  out->printf("MOUSE enabled=%d reports=%u lost=%u step=%d fast=%d/80ms\n",mouse_enabled,mouse_count,mouse_lost,mouse_step,mouse_fast);
+  out->printf("MOUSE enabled=%d single=%d reports=%u lost=%u step=%d fast=%d/80ms\n",mouse_enabled,mouse_single_qsy,mouse_count,mouse_lost,mouse_step,mouse_fast);
 }

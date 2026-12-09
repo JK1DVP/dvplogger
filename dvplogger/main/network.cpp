@@ -37,6 +37,7 @@
 #include "SD.h"
 #include "settings.h"
 #include "misc.h"
+#include "edit_buf.h"
 
 #include "ESP32FtpServer.h"
 //FtpServer ftpSrv;   //set #define FTP_DEBUG in ESP32FtpServer.h to see ftp verbose on serial
@@ -74,23 +75,30 @@ static bool parse_wifiset_line(char *line, char **ssid, char **pass)
     *sep = '\0';
     *ssid = line;
     *pass = sep + 1;
+    while (**pass == ' ' || **pass == '\t') ++(*pass);
   }
 
-  while (**pass == ' ' || **pass == '\t') ++(*pass);
-  return **ssid != '\0' && **pass != '\0';
+  // TAB format preserves leading spaces in passwords; legacy format does not.
+  return **ssid != '\0';
 }
 
 // network 関連の管理について
-// setup() で1度、その後loop() で1秒ごとにwifi_enable == True であれば、wifi 接続状態を確認して接続できるようであれば接続する。-> wifi_status = True とする。
-// wifi_count が累積5回程度NGなら、wifi_enable = False として、その後は、チェックしない。WIFIコマンドで接続しなおしをすることができる。
+// check_wifi() handles automatic reconnection; the main loop services the
+// manual selector first. An AP preference affects the next connection only;
+// a working connection is not changed merely because a preferred AP appears.
 
 // network 利用のプロセスは、それぞれで、wifi をチェックするのでなく、wifi_status を確認してTrue の時だけ実行するようにする。
+
+static bool wifi_recover_file(const char *path, const char *bak);
+static bool wifi_read_line(File& in, char *line, size_t cap, bool& valid);
+static void wifi_set_edit_ssid(const char *name);
 
 void init_multiwifi() {
   // Diagnostic split of WiFi memory cost:
   //   SD file handling / each AP registration / ESPWMAP.begin().
-  // This intentionally changes no WiFi behavior.
+  // Load existing AP registrations before applying the saved preference.
   memtrace_event("wifi cfg before SD open");
+  wifi_recover_file("/wifiset.txt", "/wifiset.bak");
   f=SD.open("/wifiset.txt","r");
   memtrace_event("wifi cfg after SD open");
   char *ssid,*pass;
@@ -98,8 +106,9 @@ void init_multiwifi() {
   
   if (f) {
     // read from wifiset.txt to add all listed ssid
-    while (readline(&f, buf, 0x0d0a, 128) != 0) {
-      if (parse_wifiset_line(buf, &ssid, &pass)) {
+    char line[128]; bool valid;
+    while (wifi_read_line(f, line, sizeof(line), valid)) {
+      if (valid && parse_wifiset_line(line, &ssid, &pass)) {
         ++wifi_ap_index;
         plogw->ostream->print("setting wifi:");
         plogw->ostream->println(ssid);
@@ -128,66 +137,339 @@ void init_multiwifi() {
   memtrace_event("wifi begin before");
   ESPWMAP.begin();
   memtrace_event("wifi begin after");
+  wifi_recover_file("/wifipref.txt", "/wifipref.bak");
+  File pref = SD.open("/wifipref.txt", "r");
+  char name[33]; bool valid;
+  if (pref && wifi_read_line(pref, name, sizeof(name), valid) && valid && ESPWMAP.registered(name)) {
+    ESPWMAP.prefer(name);
+    // The edit buffer is already initialized; display is not necessarily ready at boot.
+    strlcpy(plogw->wifi_ssid + 2, name, LEN_WIFI_SSID_WINDOW + 1);
+    plogw->wifi_ssid[1] = 0;
+  }
+  if (pref) pref.close();
 }
 
-void multiwifi_addap(char *ssid,char *passwd)
-{
-  // check
-  if ((*ssid !='\0') && (*passwd != '\0')) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);    
-    ESPWMAP.add(ssid,passwd);
-    sprintf(dp->lcdbuf, "addAp:%s",ssid);
+// The SD file is a line-oriented format: tabs/newlines cannot be encoded.
+static bool wifi_valid_name(const char *name) {
+  return name && *name && strlen(name) <= LEN_WIFI_SSID_WINDOW &&
+         !strpbrk(name, "\t\r\n");
+}
 
-    // update wifiset.txt for the entries
-    File f1;
-    f  = SD.open("/wifiset.new","w");
-    
-    f1 = SD.open("/wifiset.txt","r");
-    if (f1) {
-      // read f1 (existing entries) and updat
-      while (readline(&f1, buf, 0x0d0a, 128) != 0) {
-        char linecopy[128];
-        strlcpy(linecopy, buf, sizeof(linecopy));
-        char *old_ssid = NULL;
-        char *old_pass = NULL;
+static bool wifi_valid_password(const char *pass) {
+  if (!pass || strpbrk(pass, "\t\r\n")) return false;
+  const size_t n = strlen(pass);
+  if (n == 0 || (n >= 8 && n <= 63)) return true;
+  if (n != 64) return false;
+  for (size_t i = 0; i < n; ++i)
+    if (!isxdigit((unsigned char)pass[i])) return false;
+  return true;
+}
 
-        if (parse_wifiset_line(linecopy, &old_ssid, &old_pass) &&
-            strcmp(ssid, old_ssid) == 0) {
-          plogw->ostream->print(ssid);
-          plogw->ostream->println(" already exists");
-          // skip old entry; updated one is appended below
-        } else {
-          // Preserve unrelated entries exactly, including legacy format.
-          f.println(buf);
-        }
-      }
-      f1.close();
-    }
-    // append current entry
-    // Use TAB as the unambiguous separator; SSID may contain spaces.
-    f.print(ssid);
-    f.print("\t");
-    f.println(passwd);
-    f.flush();
-    f.close();
-    
-    // rename after removing old file
-    if (SD.remove("/wifiset.txt")) {
-      plogw->ostream->println("removed wifiset.txt");
-    }
-    
-    if (SD.rename("/wifiset.new","/wifiset.txt") == 0) {
-      if (!plogw->f_console_emu) plogw->ostream->println("renaming /wifiset.new /wifiset.txt failed");
-    } else {
-      plogw->ostream->println("success renaming wifiset.new to wifiset.txt");
-    }
-      
-    plogw->ostream->println("wifiset updated");
-  } else {
-    sprintf(dp->lcdbuf, "Please set\nSSID and Passwd");
+static void wifi_set_edit_ssid(const char *name) {
+  if (name != plogw->wifi_ssid + 2)
+    strlcpy(plogw->wifi_ssid + 2, name, LEN_WIFI_SSID_WINDOW + 1);
+  plogw->wifi_ssid[1] = strlen(plogw->wifi_ssid + 2);
+  adjust_cursor_buf(plogw->wifi_ssid);
+  request_display_update_on_demand();
+}
+
+// Read full lines (including an empty line or a final line without newline).
+// Reject oversized entries rather than truncating a credential on rewrite.
+static bool wifi_read_line(File& in, char *line, size_t cap, bool& valid) {
+  size_t n = 0;
+  valid = true;
+  if (!in.available()) return false;
+  while (in.available()) {
+    const int c = in.read();
+    if (c < 0 || c == '\n') break;
+    if (c == '\r') continue;
+    if (n + 1 < cap && c != 0) line[n++] = (char)c;
+    else valid = false;
   }
-  upd_display_info_flash(dp->lcdbuf);  
+  line[n] = 0;
+  return true;
+}
+
+static bool wifi_recover_file(const char *path, const char *bak) {
+  return SD.exists(path) || !SD.exists(bak) || SD.rename(bak, path);
+}
+
+static bool wifi_replace_file(const char *path, const char *tmp, const char *bak) {
+  if (!wifi_recover_file(path, bak)) return false;
+  if (SD.exists(bak) && !SD.remove(bak)) return false;
+  if (SD.exists(path) && !SD.rename(path, bak)) return false;
+  if (!SD.rename(tmp, path)) {
+    wifi_recover_file(path, bak);
+    return false;
+  }
+  if (SD.exists(bak)) SD.remove(bak);
+  return true;
+}
+
+static bool wifi_save_preference(const char *name) {
+  const char *path = "/wifipref.txt", *tmp = "/wifipref.new", *bak = "/wifipref.bak";
+  if (!wifi_recover_file(path, bak)) return false;
+  if (SD.exists(tmp) && !SD.remove(tmp)) return false;
+  File out = SD.open(tmp, "w");
+  if (!out) return false;
+  const bool ok = out.println(name) == strlen(name) + 2;
+  out.flush(); out.close();
+  return ok && wifi_replace_file(path, tmp, bak);
+}
+
+static bool wifi_save_ap(const char *name, const char *pass) {
+  const char *path = "/wifiset.txt", *tmp = "/wifiset.new", *bak = "/wifiset.bak";
+  if (!wifi_recover_file(path, bak)) return false;
+  if (SD.exists(tmp) && !SD.remove(tmp)) return false;
+  File out = SD.open(tmp, "w");
+  if (!out) return false;
+  File in = SD.open(path, "r");
+  bool ok = !SD.exists(path) || bool(in);
+  char line[128], copy[128];
+  bool valid;
+  while (ok && in && wifi_read_line(in, line, sizeof(line), valid)) {
+    if (!valid) { ok = false; break; }
+    strlcpy(copy, line, sizeof(copy));
+    char *old_name, *old_pass;
+    if (parse_wifiset_line(copy, &old_name, &old_pass) && !strcmp(name, old_name)) continue;
+    ok = out.println(line) == strlen(line) + 2;
+  }
+  if (in) in.close();
+  if (ok) ok = out.print(name) == strlen(name) && out.print('\t') == 1 &&
+               out.println(pass) == strlen(pass) + 2;
+  out.flush(); out.close();
+  memset(line, 0, sizeof(line)); memset(copy, 0, sizeof(copy));
+  return ok && wifi_replace_file(path, tmp, bak);
+}
+
+// All scan/connection operations are serialized with the automatic manager.
+// Keep only a bounded list on Mini: strongest 24 unique SSIDs.
+static constexpr int WIFI_PICK_MAX = 24;
+struct WifiPick { char name[33]; int8_t rssi; bool open; };
+static WifiPick wifi_picks[WIFI_PICK_MAX];
+static int wifi_pick_count = 0, wifi_pick_index = 0, wifi_pick_direction = 1;
+static bool wifi_pick_active = false, wifi_pick_pending = false;
+static bool wifi_scan_owned = false;
+static char wifi_original[33] = "", wifi_target[33] = "";
+static bool wifi_new_from_scan = false, wifi_ssid_focused = false;
+static bool wifi_force_pending = false, wifi_force_disconnect_started = false;
+static bool wifi_manual_attempt = false;
+static uint32_t wifi_pick_started = 0, wifi_scan_retry_at = 0, wifi_disconnect_started = 0, wifi_manual_started = 0;
+static void wifi_reset_link_services();
+
+static void wifi_show_pick() {
+  const WifiPick& ap = wifi_picks[wifi_pick_index];
+  wifi_set_edit_ssid(ap.name);
+  snprintf(dp->lcdbuf, sizeof(dp->lcdbuf), "WiFi AP %d/%d\n%.32s\n%lddBm %s\nUP/DN ENTER ESC",
+           wifi_pick_index + 1, wifi_pick_count, ap.name, (long)ap.rssi,
+           ESPWMAP.registered(ap.name) ? "SAVED" : (ap.open ? "OPEN" : "NEW"));
+  upd_display_info_flash(dp->lcdbuf);
+}
+
+void wifi_select_step(int direction) {
+  if (wifi_force_pending || wifi_manual_attempt) { upd_display_info_flash("WiFi connecting"); return; }
+  if (wifi_pick_pending) return;
+  if (wifi_pick_active && wifi_pick_count) {
+    wifi_pick_index = (wifi_pick_index + direction + wifi_pick_count) % wifi_pick_count;
+    wifi_show_pick();
+    return;
+  }
+  strlcpy(wifi_original, plogw->wifi_ssid + 2, sizeof(wifi_original));
+  wifi_pick_direction = direction;
+  wifi_new_from_scan = false;
+  wifi_pick_active = wifi_pick_pending = true;
+  wifi_pick_count = 0;
+  wifi_pick_started = millis();
+  wifi_scan_retry_at = wifi_pick_started;
+  if (!wifi_enable) {
+    wifi_enable = 1;
+    ESPWMAP.begin();
+  }
+  upd_display_info_flash("WiFi Scan...\nESC:Cancel");
+}
+
+bool wifi_select_cancel() {
+  if (!wifi_pick_active) return false;
+  wifi_pick_active = wifi_pick_pending = false;
+  wifi_set_edit_ssid(wifi_original);
+  upd_display_info_flash("WiFi selection\ncancelled");
+  return true;
+}
+
+void wifi_cancel_password() {
+  clear_buf(plogw->wifi_passwd);
+  if (wifi_new_from_scan) wifi_set_edit_ssid(wifi_original);
+  wifi_new_from_scan = false;
+  upd_display_info_flash("WiFi entry cancelled");
+}
+
+void wifi_select_finish_edit() {
+  // Direct editing keeps the selected SSID but ends browsing.
+  wifi_pick_active = wifi_pick_pending = false;
+}
+
+static void wifi_pick_memdiag(const char *phase,int count) {
+  const uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+  if (console) console->printf("[WIFI-PICK-MEM] %s count=%d internal=%u min=%u largest=%u psram=%u picks=%u\n",
+    phase,count,(unsigned)heap_caps_get_free_size(caps),
+    (unsigned)heap_caps_get_minimum_free_size(caps),
+    (unsigned)heap_caps_get_largest_free_block(caps),
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)sizeof(wifi_picks));
+}
+static void wifi_collect_picks(int count) {
+  wifi_pick_count = 0;
+  for (int i = 0; i < count; ++i) {
+    const String name = WiFi.SSID(i);
+    if (!wifi_valid_name(name.c_str())) continue;
+    const int32_t rssi = WiFi.RSSI(i);
+    int at = 0;
+    while (at < wifi_pick_count && strcmp(wifi_picks[at].name, name.c_str())) ++at;
+    if (at < wifi_pick_count && wifi_picks[at].rssi >= rssi) continue;
+    if (at == wifi_pick_count) {
+      if (wifi_pick_count < WIFI_PICK_MAX) ++wifi_pick_count;
+      else {
+        at = 0;
+        for (int k = 1; k < wifi_pick_count; ++k)
+          if (wifi_picks[k].rssi < wifi_picks[at].rssi) at = k;
+        if (wifi_picks[at].rssi >= rssi) continue;
+      }
+    }
+    strlcpy(wifi_picks[at].name, name.c_str(), sizeof(wifi_picks[at].name));
+    wifi_picks[at].rssi = (int8_t)(rssi < -127 ? -127 : rssi > 0 ? 0 : rssi);
+    wifi_picks[at].open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+  }
+  std::sort(wifi_picks, wifi_picks + wifi_pick_count,
+            [](const WifiPick& a, const WifiPick& b) { return a.rssi > b.rssi; });
+}
+
+static bool wifi_queue_selected(const char *name) {
+  if (!ESPWMAP.isPreferred(name) && !wifi_save_preference(name)) {
+    upd_display_info_flash("WiFi preference\nsave failed");
+    return false;
+  }
+  ESPWMAP.prefer(name);
+  strlcpy(wifi_target, name, sizeof(wifi_target));
+  wifi_new_from_scan = false;
+  wifi_force_pending = true;
+  wifi_force_disconnect_started = false;
+  wifi_manual_attempt = false;
+  wifi_select_finish_edit();
+  wifi_set_edit_ssid(name);
+  clear_buf(plogw->wifi_passwd);
+  if (!wifi_enable) { wifi_enable = 1; ESPWMAP.begin(); }
+  upd_display_info_flash("WiFi connecting\nPlease wait");
+  return true;
+}
+
+bool wifi_select_enter() {
+  if (wifi_pick_pending) { upd_display_info_flash("WiFi Scan...\nESC:Cancel"); return false; }
+  if (wifi_force_pending || wifi_manual_attempt) { upd_display_info_flash("WiFi connecting"); return false; }
+  char name[LEN_WIFI_SSID_WINDOW + 1];
+  strlcpy(name, plogw->wifi_ssid + 2, sizeof(name));
+  if (!wifi_valid_name(name)) { upd_display_info_flash("Set valid SSID"); return false; }
+  if (ESPWMAP.registered(name)) { wifi_queue_selected(name); return false; }
+  wifi_new_from_scan = wifi_pick_active;
+  wifi_select_finish_edit();
+  clear_buf(plogw->wifi_passwd);
+  upd_display_info_flash("New WiFi AP\nEnter password\n(or empty if OPEN)");
+  return true;
+}
+
+bool multiwifi_addap(const char *ssid, const char *passwd) {
+  if (!wifi_valid_name(ssid) || !wifi_valid_password(passwd)) {
+    upd_display_info_flash("Invalid WiFi entry\nSSID 1-32 bytes\nPass 8-63 / 64 hex\nEmpty for OPEN");
+    return false;
+  }
+  if (!*passwd) {
+    bool open_found = false;
+    for (int i = 0; i < wifi_pick_count; ++i)
+      if (!strcmp(ssid, wifi_picks[i].name) && wifi_picks[i].open) open_found = true;
+    if (!open_found) {
+      upd_display_info_flash("Password required\nScan OPEN AP first");
+      return false;
+    }
+  }
+  if (wifi_force_pending || wifi_manual_attempt) {
+    upd_display_info_flash("WiFi connecting");
+    return false;
+  }
+  char name[LEN_WIFI_SSID_WINDOW + 1], pass[LEN_WIFI_PASSWD_WINDOW + 1];
+  strlcpy(name, ssid, sizeof(name));
+  strlcpy(pass, passwd, sizeof(pass));
+  const bool saved = wifi_save_ap(name, pass);
+  if (saved) ESPWMAP.add(name, pass);
+  memset(pass, 0, sizeof(pass));
+  if (!saved) {
+    upd_display_info_flash("WiFi AP save failed");
+    return false;
+  }
+  return wifi_queue_selected(name);
+}
+
+void wifi_select_service(bool ssid_focused) {
+  wifi_ssid_focused = ssid_focused;
+  if (!ssid_focused && wifi_pick_active) wifi_select_cancel();
+  if (!wifi_enable) return;
+  if (wifi_manual_attempt) {
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == wifi_target) {
+      wifi_manual_attempt = false;
+      wifi_pick_memdiag("connected",0);
+    } else if ((uint32_t)(millis() - wifi_manual_started) >= 15000) {
+      wifi_manual_attempt = false;
+      upd_display_info_flash("Preferred AP failed\nTrying other APs");
+    }
+  }
+  if (!wifi_pick_pending && !wifi_scan_owned && !wifi_force_pending) return;
+  int n = WiFi.scanComplete();
+  if (wifi_pick_pending) {
+    if (n == WIFI_SCAN_RUNNING) wifi_scan_owned = true;
+    else if (n >= 0) {
+      wifi_pick_memdiag("scan complete",n);
+      wifi_collect_picks(n);
+      WiFi.scanDelete(); wifi_scan_owned = false; wifi_pick_pending = false;
+      wifi_pick_memdiag("scan released",n);
+      if (wifi_pick_count) {
+        wifi_pick_index = wifi_pick_direction > 0 ? 0 : wifi_pick_count - 1;
+        wifi_show_pick();
+      } else {
+        wifi_pick_active = false;
+        upd_display_info_flash("No WiFi AP found\nEnter SSID manually");
+      }
+    } else if (!ESPWMAP.connecting() && (int32_t)(millis() - wifi_scan_retry_at) >= 0) {
+      wifi_scan_retry_at = millis() + 1000;
+      wifi_pick_memdiag("scan start",0);
+      n = WiFi.scanNetworks(true);
+      wifi_scan_owned = n == WIFI_SCAN_RUNNING || n >= 0;
+    }
+    if (wifi_pick_pending && (uint32_t)(millis() - wifi_pick_started) >= 30000) {
+      wifi_select_cancel();
+      upd_display_info_flash("WiFi scan timeout");
+    }
+  }
+  if (wifi_scan_owned && !wifi_pick_pending && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+    WiFi.scanDelete(); wifi_scan_owned = false;
+  }
+  if (wifi_force_pending && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+    WiFi.scanDelete(); wifi_scan_owned = false;
+    if (!wifi_force_disconnect_started) {
+      wifi_force_disconnect_started = true;
+      wifi_disconnect_started = millis();
+      wifi_reset_link_services();
+      WiFi.disconnect(false);
+      return; // wait for disconnect event before WiFi.begin
+    }
+    if ((uint32_t)(millis() - wifi_disconnect_started) < 100) return;
+    if (WiFi.status() == WL_CONNECTED) {
+      if ((uint32_t)(millis() - wifi_disconnect_started) >= 3000) {
+        wifi_force_pending = wifi_force_disconnect_started = false;
+        upd_display_info_flash("WiFi disconnect\ntimeout");
+      }
+      return;
+    }
+    wifi_force_pending = wifi_force_disconnect_started = false;
+    wifi_manual_attempt = ESPWMAP.connectSelected(wifi_target);
+    wifi_manual_started = millis();
+  }
 }
 
 void print_wifiinfo() {
@@ -344,7 +626,7 @@ void flush_espwmap_memdiag() {
   ESPWMAPDiagEvent e;
   static uint32_t last_dropped = 0;
   while (ESPWMAP.popDiag(&e)) {
-    console->printf("[ESPWMAP-MEM] %-20s free=%lu largest=%lu min=%lu\n",
+    console->printf("[ESPWMAP-MEM] %-20s internal=%lu largest=%lu min=%lu\n",
                     e.phase ? e.phase : "?",
                     (unsigned long)e.free8,
                     (unsigned long)e.largest8,
@@ -516,6 +798,16 @@ void network_display_error(const char *message) {
   upd_display_info_flash(last_message);
 }
 
+static void wifi_reset_link_services() {
+  wifi_status = 0;
+  wifi_link_connected_since_ms = 0;
+  stop_mdns_service();
+  stop_ntp_service();
+  ntp_next_attempt_ms = 0;
+  ntp_synced_state = false;
+  cluster.stat = 0;
+}
+
 int check_wifi() {
   // Keep a valid local Wi-Fi link even when the tethering phone has no
   // Internet route.  ESPWMAP.handle() may scan/reselect APs, so calling it
@@ -529,9 +821,11 @@ int check_wifi() {
     return 0;
   }
 
+  if (wifi_force_disconnect_started) return 0;
   const wl_status_t current = WiFi.status();
 
   if (current == WL_CONNECTED) {
+    ESPWMAP.connected();
     const bool newly_connected = (wifi_status == 0);
     wifi_count = 0;
     wifi_status = 1;
@@ -540,13 +834,14 @@ int check_wifi() {
     if (newly_connected) {
       wifi_link_connected_since_ms = millis();
       ntp_next_attempt_ms = 0;
+      if (!wifi_ssid_focused && !wifi_pick_active && !wifi_force_pending && !plogw->wifi_ssid[2]) wifi_set_edit_ssid(WiFi.SSID().c_str());
       snprintf(dp->lcdbuf, sizeof(dp->lcdbuf),
-               "WiFi Connected\n%s\nLocal services OK",
-               WiFi.localIP().toString().c_str());
+               "WiFi Connected\n%.32s\n%s\n%ddBm",
+               WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
       upd_display_info_flash(dp->lcdbuf);
       memtrace_event("wifi connected");
-      console->printf("WIFI: link connected ip=%s rssi=%d; Internet not required\n",
-                      WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      console->printf("WIFI: link connected ssid=%s ip=%s rssi=%d; Internet not required\n",
+                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
       ensure_mdns_service();
     }
     return 1;
@@ -571,6 +866,7 @@ int check_wifi() {
     console->println("NTP: stopped because local Wi-Fi link is down");
   }
 
+  if (wifi_pick_pending || wifi_scan_owned || wifi_force_pending) return 0;
   const uint32_t now = millis();
   if ((int32_t)(now - next_connect_attempt_ms) < 0) return 0;
   next_connect_attempt_ms = now + WIFI_CONNECT_RETRY_MS;
@@ -579,14 +875,16 @@ int check_wifi() {
   const wl_status_t status = timed_espwmap_handle("connect");
   memtrace_event("wifi retry after");
   if (status == WL_CONNECTED || WiFi.status() == WL_CONNECTED) {
+    ESPWMAP.connected();
     wifi_count = 0;
     wifi_status = 1;
     wifi_link_connected_since_ms = millis();
+    if (!wifi_ssid_focused && !wifi_pick_active && !plogw->wifi_ssid[2]) wifi_set_edit_ssid(WiFi.SSID().c_str());
     next_connect_attempt_ms = 0;
     ntp_next_attempt_ms = 0;
     snprintf(dp->lcdbuf, sizeof(dp->lcdbuf),
-             "WiFi Connected\n%s\nLocal services OK",
-             WiFi.localIP().toString().c_str());
+             "WiFi Connected\n%.32s\n%s\n%ddBm",
+             WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
     upd_display_info_flash(dp->lcdbuf);
     memtrace_event("wifi connected");
     ensure_mdns_service();
@@ -648,6 +946,8 @@ void set_wifi_enabled(int enabled) {
 
   if (!enabled) {
     wifi_enable = 0;
+    wifi_select_finish_edit();
+    wifi_force_pending = wifi_force_disconnect_started = wifi_manual_attempt = wifi_scan_owned = false;
     wifi_link_connected_since_ms = 0;
     if (mdns_started) stop_mdns_service();
     if (ntp_client_started || esp_sntp_enabled()) {
@@ -658,6 +958,7 @@ void set_wifi_enabled(int enabled) {
     console->println("WIFI: disabling station and disconnecting");
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
+    WiFi.scanDelete();
     return;
   }
 

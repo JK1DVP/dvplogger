@@ -2106,6 +2106,7 @@ static void finish_incremental_makedupe_rebuild()
                   makedupe_rebuild.count,
                   (unsigned long)(millis() - makedupe_rebuild.started_ms));
   makedupe_rebuild.active = false;
+  finish_contest_runtime_presets();
   makedupe_rebuild.waiting_subcpu_finish = false;
   bandmap_dupe_rebuild_end();
   if (dupechk->dupechk_at != 1) contest_stats_finish_rebuild(true);

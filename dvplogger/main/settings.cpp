@@ -29,6 +29,7 @@
 #include "variables.h"
 #include "settings.h"
 #include "contest.h"
+#include "web_server.h"
 #include "user_contest_md.h"
 #include "cat.h"
 #include "cluster.h"
@@ -761,6 +762,7 @@ int load_settings(const char *fn) {
   
   // Restore the exact active/previous contest names before selecting the
   // contest.  contest_id alone cannot distinguish User MD contests.
+  capture_default_contest_messages();
   restore_saved_contest_selection();
 
   // iambic keyer
@@ -841,10 +843,12 @@ int save_settings(const char *fn) {
       if (!plogw->f_console_emu) plogw->ostream->println(*(int *)(settings_dict[i].value));
       f.println(*(int *)(settings_dict[i].value));
       break;
-    case DICT_VALUE_TYPE_CHARARRAY:
-      if (!plogw->f_console_emu) plogw->ostream->println((char *)(settings_dict[i].value));
-      f.println((char *)(settings_dict[i].value));
+    case DICT_VALUE_TYPE_CHARARRAY: {
+      const char *value = default_contest_setting_value((char *)settings_dict[i].value);
+      if (!plogw->f_console_emu) plogw->ostream->println(value);
+      f.println(value);
       break;
+    }
     }
     i++;  // to the next value
   }

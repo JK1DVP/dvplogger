@@ -114,8 +114,8 @@
 #define LEN_POWER_WINDOW 13
 #define LEN_CWMSG_WINDOW 30
 #define LEN_EMAIL_ADDR_WINDOW 40
-#define LEN_WIFI_SSID_WINDOW 30
-#define LEN_WIFI_PASSWD_WINDOW 30
+#define LEN_WIFI_SSID_WINDOW 32
+#define LEN_WIFI_PASSWD_WINDOW 64
 
 //#define LEN_REMARKS_WINDOW 37
 #define LEN_REMARKS_WINDOW (LEN_REMARKS+1)
@@ -342,6 +342,7 @@ struct radio {
   int bandid_target; // program-requested band while CAT QSY is pending; 0 otherwise
   
   int bandid_bandmap;// current bandid for the bandmap display
+  bool mouse_bandmap_after_qsy; // explicit swipe after the current CAT request
 
   int band_mask; // corresponding band of set bit is inhibited to switch (apply bandmap selection to select radio and manually switch band )
   int band_mask_priority; // if band_mask_priority bit is set this rig is priotized to focus in the band when selected in the bandmap 

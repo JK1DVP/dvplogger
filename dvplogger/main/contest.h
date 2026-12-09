@@ -26,8 +26,11 @@
 #define CW_PH_DUPE_OK 0xff  // QSO both CW and PHONE counts point
 
 void set_contest_id();
+// NULL means the no-contest/default (NOMULTI) context.
+const char *confirmed_contest_name();
 void search_contest_id_from_name();
 bool alternate_contest();
+bool select_contest_single(const char *input);
 bool select_contest_pair(const char *main_name, const char *sub_name);
 void process_pending_contest_pair();
 void contest_entry_set_single(const char *name);

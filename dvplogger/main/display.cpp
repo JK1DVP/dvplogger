@@ -1280,7 +1280,7 @@ static void upd_display_render(bool flush_to_oled) {
           sprintf(dp->lcdbuf, "%-s", plogw->jcc + 2);
           break;
         case 20:  // rig_name
-          sprintf(dp->lcdbuf, "%-s", radio->rig_name + 2);
+          snprintf(dp->lcdbuf, sizeof(dp->lcdbuf), "%s", rig_picker_display_name(radio));
           break;
         case 21:  // cluster_name
           //sprintf(dp->lcdbuf, "%-s", plogw->cluster_name + 2);
@@ -1299,9 +1299,13 @@ static void upd_display_render(bool flush_to_oled) {
         case 25:  // wifi_ssid
           upd_display_put_lcdbuf(plogw->wifi_ssid + 2, plogw->wifi_ssid[1], 16, 0);
           break;
-        case 26:  // wifi_passwd
-          upd_display_put_lcdbuf(plogw->wifi_passwd + 2, plogw->wifi_passwd[1], 16, 0);
+        case 26: { // wifi_passwd: never mirror plaintext to OLED/terminal
+          char masked[LEN_WIFI_PASSWD_WINDOW + 1];
+          size_t n = strlen(plogw->wifi_passwd + 2);
+          memset(masked, '*', n); masked[n] = 0;
+          upd_display_put_lcdbuf(masked, plogw->wifi_passwd[1], 16, 0);
           break;
+        }
         case 27:  // rig_spec_str
           upd_display_put_lcdbuf(radio->rig_spec_str + 2, radio->rig_spec_str[1], 16, 0);
           break;
@@ -2376,6 +2380,7 @@ void upd_display_bandmap() {
   // Many normal UI paths request a bandmap redraw asynchronously; ignore
   // those redraws here so they cannot overwrite the satellite screen.
   if (plogw->sat) return;
+  if (defer_display(DISPLAY_REQ_BANDMAP)) return;
 
   static uint32_t trace_sequence = 0;
   const uint32_t this_trace = ++trace_sequence;
@@ -2431,18 +2436,26 @@ void upd_display_bandmap() {
 
   f_worked = 0;
   // print on frequency station on top every time if we have
-  int onfreq_bandid = radio->bandid;
-  int i_onfreq = find_on_freq_bandmap(radio->bandid, radio->freq, 100/FREQ_UNIT);
-  idx = radio->bandid - 1;
+  // Preview a programmed QSY without changing the rig-confirmed state.
+  const bool qsy_pending = radio->f_freqchange_pending &&
+      radio->bandid_target > 0 && radio->bandid_target < N_BAND;
+  const int onfreq_bandid = qsy_pending ? radio->bandid_target : radio->bandid;
+  const unsigned int onfreq_freq = qsy_pending ? radio->freq_target : radio->freq;
+  int i_onfreq = find_on_freq_bandmap(onfreq_bandid, onfreq_freq, 100/FREQ_UNIT);
+  idx = onfreq_bandid - 1;
   if ((i_onfreq != -1) && (idx >= 0)) {
     bandmap_disp.f_onfreq = 1;
     p = bandmap[idx].entry + i_onfreq;
-    strncpy(bandmap_disp.on_freq_station, p->station, 10);
+    strlcpy(bandmap_disp.on_freq_station, p->station,
+            sizeof(bandmap_disp.on_freq_station));
     bandmap_disp.on_freq_modeid = p->mode;
 
     // check if already worked this station
     //    if (dupe_check_nocallhist(p->station, bandid * 4 + modetype[p->mode], plogw->mask)) {
-    if (dupe_check_nocallhist(p->station, bandmode_param(radio->bandid,modetype[p->mode]), plogw->mask)) {
+    // No synchronous SUBCPU lookup while drawing the QSY preview.
+    // Its DUPE flags are maintained by the background bandmap job.
+    if (qsy_pending ? ((p->flag & BANDMAP_ENTRY_FLAG_WORKED) != 0) :
+        dupe_check_nocallhist(p->station, bandmode_param(onfreq_bandid,modetype[p->mode]), plogw->mask)) {
       // already worked
       f_worked = 1;
       if (!plogw->f_console_emu) {
@@ -2475,7 +2488,7 @@ void upd_display_bandmap() {
       plogw->ostream->print("\033[0m\033[39m");
     }
     // put underline
-    u8g2_l->drawHLine(0, dp->hcol[1] - 1, 128);
+    if (!qsy_pending) u8g2_l->drawHLine(0, dp->hcol[1] - 1, 128);
     if (f_worked) {
       // middle line
       u8g2_l->drawHLine(0, dp->hcol[1] - 5, 128);
@@ -2483,6 +2496,7 @@ void upd_display_bandmap() {
 
   } else {
     bandmap_disp.f_onfreq = 0;
+    bandmap_disp.on_freq_station[0] = '\0';
   }
 
 

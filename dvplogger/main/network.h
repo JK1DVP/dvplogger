@@ -32,7 +32,13 @@ bool network_external_service_ready(uint32_t delay_ms);
 bool network_ntp_started();
 bool network_ntp_synced();
 void set_wifi_enabled(int enabled);
-void multiwifi_addap(char *ssid,char *passwd);
+bool multiwifi_addap(const char *ssid, const char *passwd);
+void wifi_select_step(int direction);
+bool wifi_select_enter(); // true: move to password field
+bool wifi_select_cancel();
+void wifi_cancel_password();
+void wifi_select_service(bool ssid_focused);
+void wifi_select_finish_edit();
 int println_tcpserver(void *arg,const char *s);
 void ftp_service_loop();
 

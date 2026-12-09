@@ -15,7 +15,7 @@ if(NOT JK1DVPLOG_HWVER STREQUAL "1"
         "JK1DVPLOG_HWVER must be 1 or 3")
 endif()
 
-set(PROJECT_VER "0.1.5")
+set(PROJECT_VER "0.1.6")
 project(jk1dvplog_ext)
 
 

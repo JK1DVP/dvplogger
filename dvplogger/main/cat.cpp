@@ -421,6 +421,7 @@ int is_manual_rig(struct radio *radio) {
 void set_frequency_rig_radio(unsigned int freq, struct radio *radio) {
   if (!radio->enabled) return;
 
+  radio->mouse_bandmap_after_qsy = false;
   radio->f_freqchange_program = 1;
   radio->freq_target = freq;
   radio->bandid_target = freq2bandid(freq);
@@ -3134,7 +3135,9 @@ static void set_frequency_internal(int freq, struct radio *radio,
       radio->freq = (unsigned int)freq;
       radio->bandid = confirmed_bandid;
       radio->bandid_prev = confirmed_bandid;
-      radio->bandid_bandmap = confirmed_bandid;
+      if (!radio->mouse_bandmap_after_qsy)
+        radio->bandid_bandmap = confirmed_bandid;
+      radio->mouse_bandmap_after_qsy = false;
 
       radio->f_freqchange_pending = 0;
       radio->f_freqchange_program = 0;
@@ -3162,7 +3165,7 @@ static void set_frequency_internal(int freq, struct radio *radio,
       if (verbose & 16)
         console->printf("freq_change_completed actual=%u/b%d\n",
                         radio->freq, radio->bandid);
-      bandmap_disp.f_update = 1;
+      request_bandmap_update_on_demand();
       radio->f_recall_freq_mode_filt = 0;
       return;
     }
@@ -3182,6 +3185,7 @@ static void set_frequency_internal(int freq, struct radio *radio,
         radio->freq_readback_once_pending = false;
         radio->freqchange_retry = 0;
         radio->bandid_target = 0;
+        request_bandmap_update_on_demand(); // discard failed QSY preview
         if (verbose & 16) plogw->ostream->println("freq_change akirameru");
       }
     }
@@ -7085,6 +7089,7 @@ void init_radio(struct radio *radio, const char *rig_name) {
   radio->yaesu_meter_after_tx = 0;
 
   radio->bandid_bandmap = 0;
+  radio->mouse_bandmap_after_qsy = false;
 
   radio->f_tone_keying = 0;
 

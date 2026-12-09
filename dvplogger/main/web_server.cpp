@@ -499,9 +499,8 @@ void process_web_ui_queue() {
           strlcpy(plogw->sent_exch + 2, cmd.input0, LEN_SENT_EXCH_WINDOW + 1);
           plogw->sent_exch[1] = strlen(plogw->sent_exch + 2);
           // Keep the currently selected contest preset in sync with /op.
-          if (plogw->contest_id != 0 && plogw->contest_name[2])
-            save_contest_runtime_preset(plogw->contest_name + 2);
-          save_settings("");
+          if (!save_selected_contest_messages())
+            upd_display_info_flash("Contest save failed");
           break;
         case 5: strlcpy(plogw->my_callsign+2, cmd.input0, LEN_CALL_WINDOW + 1); break;
       }
@@ -1609,7 +1608,7 @@ InputRestrict pwin_type_index(int i) {
   case 25:
   case 26:return Allowall; // Cluster2 startup commands
   case 5:return Allowall; // "Wifi_SSID" may legally contain spaces
-  case 6:return Nospace; // "Wifi_Passwd";
+  case 6:return Allowall; // "Wifi_Passwd";
   default : return Allowall;
   }
 }  
@@ -1801,6 +1800,7 @@ function updateSetting(index) {
     .then(res => res.text())
     .then(msg => {
       document.getElementById("status").innerText = msg;
+      if (Number(index) === 6) input.value = "";
     });
 }
 
@@ -1828,7 +1828,7 @@ document.addEventListener("DOMContentLoaded", () => {
         .then(msg => { document.getElementById('status').innerText = msg; });
     });
   });
-  const inputs = document.querySelectorAll("input[type=text]");
+  const inputs = document.querySelectorAll("input[type=text], input[type=password]");
   inputs.forEach(input => {
     input.addEventListener("keydown", function(event) {
       if (event.key === "Enter") {
@@ -2045,7 +2045,7 @@ document.addEventListener("DOMContentLoaded", () => {
 const char *example_input_html = R"rawliteral(
 <div class="setting">
   <label for="edit_%d">%s</label>
-  <input type="text" id="edit_%d" data-index="%d" value="%s" maxlength="%d"
+  <input type="%s" id="edit_%d" data-index="%d" value="%s" maxlength="%d"
     enterkeyhint="done" autocomplete="off" spellcheck="false" %s>
   <button type="button" onclick="updateSetting(%d)">Apply</button>
 </div>
@@ -2207,16 +2207,39 @@ struct ContestWebPreset {
   char f5[LEN_CWMSG_WINDOW + 1];
   char exch[LEN_SENT_EXCH_WINDOW + 1];
   bool dupe_separate;
+  bool extended;
+  char extra_cw[3][LEN_CWMSG_WINDOW + 1]; // F4,F6,F7
+  char rtty[N_CWMSG][LEN_CWMSG_WINDOW + 1];
 };
+static ContestWebPreset contest_defaults;
+static bool contest_defaults_valid = false;
+static void capture_contest_messages(ContestWebPreset &p);
+static void set_current_contest_messages(const ContestWebPreset &p);
+void capture_default_contest_messages() {
+  capture_contest_messages(contest_defaults);
+  contest_defaults_valid = true;
+}
+const char *default_contest_setting_value(const char *value) {
+  if (!contest_defaults_valid) return value;
+  if (value == plogw->sent_exch + 2) return contest_defaults.exch;
+  const char *cw[] = {contest_defaults.f1, contest_defaults.f2,
+    contest_defaults.f3, contest_defaults.extra_cw[0], contest_defaults.f5,
+    contest_defaults.extra_cw[1], contest_defaults.extra_cw[2]};
+  for (int i=0;i<N_CWMSG;++i) {
+    if (value == plogw->cw_msg[i]+2) return cw[i];
+    if (value == plogw->rtty_msg[i]+2) return contest_defaults.rtty[i];
+  }
+  return value;
+}
 
-// Cache CONTEST.TXT itself rather than materializing every preset into RAM.
-// The file is small (currently about 562 bytes), so a fixed buffer is both
-// cheaper and more deterministic than N_CONTEST ContestWebPreset objects.
-// Lookups scan this RAM snapshot and parse only the requested preset.  Thus a
-// MAKEDUPE rebuild reads the SD card once, but does not allocate a preset table.
-static constexpr size_t CONTEST_PRESET_CACHE_BYTES = 2048;
-static char contest_web_file_cache[CONTEST_PRESET_CACHE_BYTES];
-static size_t contest_web_file_cache_len = 0;
+// Only historical User Contest masks are needed in the per-QSO rebuild path.
+// 0=absent, 1=combined CW/Phone, 2=separate. Indexed by persistent runtime ID.
+static uint8_t contest_user_masks[USER_MD_RUNTIME_ID_LAST - USER_MD_RUNTIME_ID_FIRST + 1];
+static char contest_exch_name[LEN_CONTEST_NAME + 1];
+static char contest_exch_value[LEN_SENT_EXCH_WINDOW + 1];
+static bool contest_exch_cached = false, contest_exch_found = false;
+// One bounded row on the stack, not a permanent image of the entire file.
+static constexpr size_t CONTEST_ROW_BYTES = 512;
 static ContestWebPreset contest_web_scratch;
 static ContestWebPreset *contest_web_pending_save = NULL;
 static bool contest_web_presets_loaded = false;
@@ -2315,9 +2338,9 @@ static bool parse_contest_preset_line(const char *line, size_t line_len,
   if (!line || !wanted_name || !out) return false;
   if (line_len && line[line_len - 1] == '\r') --line_len;
 
-  size_t tab[6];
+  size_t tab[16];
   size_t ntabs = 0;
-  for (size_t i = 0; i < line_len && ntabs < 6; ++i) {
+  for (size_t i = 0; i < line_len && ntabs < 16; ++i) {
     if (line[i] == '\t') tab[ntabs++] = i;
   }
   if (ntabs < 3 || tab[0] < 1) return false;
@@ -2340,7 +2363,17 @@ static bool parse_contest_preset_line(const char *line, size_t line_len,
       copy_web_span(out->exch, sizeof(out->exch),
                     line + tab[4] + 1, tab[5] - tab[4] - 1);
       out->dupe_separate =
-          web_span_to_int(line + tab[5] + 1, line_len - tab[5] - 1) != 0;
+          web_span_to_int(line + tab[5] + 1,
+              (ntabs>6?tab[6]:line_len) - tab[5] - 1) != 0;
+      if (ntabs == 16) {
+        out->extended = true;
+        for (size_t i=0;i<10;++i) {
+          char *dest = i<3 ? out->extra_cw[i] : out->rtty[i-3];
+          size_t end = i==9 ? line_len : tab[7+i];
+          copy_web_span(dest, LEN_CWMSG_WINDOW+1, line+tab[6+i]+1,
+                        end-tab[6+i]-1);
+        }
+      }
     } else {
       copy_web_span(out->exch, sizeof(out->exch),
                     line + tab[4] + 1, line_len - tab[4] - 1);
@@ -2366,21 +2399,29 @@ static void initialize_user_contest_slot_defaults() {
   }
 }
 
-static void parse_user_slots_from_cache() {
-  memset(contest_web_user_slot, 0, sizeof(contest_web_user_slot));
-  size_t pos = 0;
-  while (pos < contest_web_file_cache_len) {
-    size_t end = pos;
-    while (end < contest_web_file_cache_len && contest_web_file_cache[end] != '\n') ++end;
-    size_t line_len = end - pos;
-    if (line_len && contest_web_file_cache[pos + line_len - 1] == '\r') --line_len;
+// Consume an entire line even when it exceeds the supported row size.
+// -1 = overflow or read error; 0 = EOF; 1 = complete row.
+static int read_contest_row(File &f, char *line, size_t cap, size_t &len) {
+  len=0; bool overflow=false;
+  while (f.available()) {
+    int c=f.read();
+    if (c<0) return -1;
+    if (c=='\n') { line[len]=0; return overflow ? -1 : 1; }
+    if (len+1<cap) line[len++]=(char)c; else overflow=true;
+  }
+  line[len]=0;
+  if (f.position() < f.size()) return -1; // premature EOF / read failure
+  return overflow ? -1 : (len ? 1 : 0);
+}
+static void parse_user_slot_row(const char *line, size_t line_len) {
+  if (line_len && line[line_len-1]=='\r') --line_len;
     for (int i = 0; i < N_USER_CONTEST_SLOTS; ++i) {
       char prefix[16];
       const int prefix_len = snprintf(prefix, sizeof(prefix), "#USER_SLOT%d=", i + 1);
       if (prefix_len <= 0 || (size_t)prefix_len > line_len ||
-          memcmp(contest_web_file_cache + pos, prefix, (size_t)prefix_len) != 0)
+          memcmp(line, prefix, (size_t)prefix_len) != 0)
         continue;
-      const char *value = contest_web_file_cache + pos + prefix_len;
+      const char *value = line + prefix_len;
       size_t value_len = line_len - (size_t)prefix_len;
       while (value_len && (*value == ' ' || *value == '\t')) { ++value; --value_len; }
       while (value_len && (value[value_len - 1] == ' ' || value[value_len - 1] == '\t')) --value_len;
@@ -2398,93 +2439,81 @@ static void parse_user_slots_from_cache() {
       if (valid) contest_web_user_slot[i][value_len] = '\0';
       else contest_web_user_slot[i][0] = '\0';
     }
-    pos = end < contest_web_file_cache_len ? end + 1 : end;
-  }
-  initialize_user_contest_slot_defaults();
 }
-
-static bool read_contest_file_into_cache() {
-  contest_web_file_cache[0] = '\0';
-  contest_web_file_cache_len = 0;
-  if (!SD.exists(CONTEST_PRESET_FILE) && SD.exists("/CONTEST.BAK"))
-    SD.rename("/CONTEST.BAK", CONTEST_PRESET_FILE);
-  File f = SD.open(CONTEST_PRESET_FILE, FILE_READ);
-  if (!f) {
-    contest_web_file_loaded = false;
-    contest_web_file_size = 0;
-    parse_user_slots_from_cache();
-    return false;
-  }
-  contest_web_file_size = f.size();
-  if (contest_web_file_size >= sizeof(contest_web_file_cache)) {
-    f.close();
-    contest_web_file_loaded = false;
-    set_contest_web_status(String("preset file too large for RAM cache: ") +
-                           String(contest_web_file_size) + " bytes");
-    parse_user_slots_from_cache();
-    return false;
-  }
-  contest_web_file_cache_len = f.readBytes(
-      contest_web_file_cache, contest_web_file_size);
-  f.close();
-  contest_web_file_cache[contest_web_file_cache_len] = '\0';
-  contest_web_file_loaded = true;
-  parse_user_slots_from_cache();
-  return true;
+static void contest_memdiag(const char *phase) {
+  const uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+  if (console) console->printf("[CONTEST-MEM] %s internal=%u min=%u largest=%u psram=%u mask=%u\n",
+    phase,(unsigned)heap_caps_get_free_size(caps),
+    (unsigned)heap_caps_get_minimum_free_size(caps),
+    (unsigned)heap_caps_get_largest_free_block(caps),
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+    (unsigned)sizeof(contest_user_masks));
 }
-
 static void load_contest_web_presets() {
   if (contest_web_presets_loaded) return;
-  contest_web_presets_loaded = true;
-  if (!read_contest_file_into_cache()) {
-    if (!contest_web_file_size)
-      set_contest_web_status(String("preset file not found at ") +
-                             CONTEST_PRESET_FILE + "; using default User presets");
-    return;
+  contest_web_presets_loaded=true;
+  contest_exch_cached=false;
+  memset(contest_user_masks,0,sizeof(contest_user_masks));
+  memset(contest_web_user_slot,0,sizeof(contest_web_user_slot));
+  if (!SD.exists(CONTEST_PRESET_FILE) && SD.exists("/CONTEST.BAK"))
+    SD.rename("/CONTEST.BAK",CONTEST_PRESET_FILE);
+  // Resolve IDs before opening the row reader (the ID loader can open SD).
+  user_md_runtime_id("UserPRESET1",false);
+  File f=SD.open(CONTEST_PRESET_FILE,FILE_READ);
+  contest_web_file_loaded=!!f;
+  contest_web_file_size=f ? f.size() : 0;
+  if (f) {
+    char line[CONTEST_ROW_BYTES]; size_t len; int rc;
+    while ((rc=read_contest_row(f,line,sizeof(line),len))!=0) {
+      if (rc<0) { contest_web_file_loaded=false; break; }
+      parse_user_slot_row(line,len);
+      const char *tab=(const char*)memchr(line,'\t',len);
+      if (!tab || tab-line>LEN_CONTEST_NAME || tab==line) continue;
+      char name[LEN_CONTEST_NAME+1]; copy_web_span(name,sizeof(name),line,tab-line);
+      if (!is_user_md_contest_name(name)) continue;
+      uint8_t id=user_md_runtime_id(name,false);
+      if (id<USER_MD_RUNTIME_ID_FIRST || id>USER_MD_RUNTIME_ID_LAST) continue;
+      // Read only the sixth tab field (mask); older records default to combined.
+      unsigned tabs=0; const char *v=nullptr;
+      for (size_t i=0;i<len;++i) if (line[i]=='\t' && ++tabs==6) {v=line+i+1;break;}
+      if (tabs<3) continue;
+      contest_user_masks[id-USER_MD_RUNTIME_ID_FIRST]=v && web_span_to_int(v,line+len-v)!=0 ? 2 : 1;
+    }
+    f.close();
   }
-  set_contest_web_status(String("cached ") + CONTEST_PRESET_FILE + " (" +
-                         String(contest_web_file_cache_len) + " bytes)");
+  initialize_user_contest_slot_defaults();
+  if (!contest_web_file_loaded && contest_web_file_size)
+    set_contest_web_status("preset scan incomplete (read error or oversized row)");
 }
-
-// Return the last matching line, preserving the historical last-value-wins
-// semantics without keeping a parsed object for every contest.
 static ContestWebPreset *find_contest_web_preset(const char *name, bool create) {
   if (!name || !*name) return NULL;
   load_contest_web_presets();
-  ContestWebPreset found;
-  bool have = false;
-  size_t pos = 0;
-  while (pos < contest_web_file_cache_len) {
-    size_t end = pos;
-    while (end < contest_web_file_cache_len && contest_web_file_cache[end] != '\n') ++end;
-    size_t line_len = end - pos;
-    ContestWebPreset candidate;
-    if (parse_contest_preset_line(contest_web_file_cache + pos, line_len,
-                                  name, &candidate)) {
-      found = candidate;
-      have = true;
+  File f=SD.open(CONTEST_PRESET_FILE,FILE_READ);
+  bool have=false, complete=true;
+  if (f) {
+    char line[CONTEST_ROW_BYTES]; size_t len; int rc;
+    while ((rc=read_contest_row(f,line,sizeof(line),len))!=0) {
+      if (rc<0) {complete=false;break;}
+      if (parse_contest_preset_line(line,len,name,&contest_web_scratch)) have=true;
     }
-    pos = end < contest_web_file_cache_len ? end + 1 : end;
-  }
-  if (have) {
-    contest_web_scratch = found;
-    return &contest_web_scratch;
-  }
+    f.close();
+  } else if (SD.exists(CONTEST_PRESET_FILE)) complete=false;
+  if (!complete) return NULL;
+  if (have) return &contest_web_scratch;
   if (!create) return NULL;
-  memset(&contest_web_scratch, 0, sizeof(contest_web_scratch));
-  contest_web_scratch.used = true;
-  strlcpy(contest_web_scratch.name, name, sizeof(contest_web_scratch.name));
+  memset(&contest_web_scratch,0,sizeof(contest_web_scratch));
+  contest_web_scratch.used=true;
+  strlcpy(contest_web_scratch.name,name,sizeof(contest_web_scratch.name));
   return &contest_web_scratch;
 }
-
 void reload_contest_runtime_presets() {
-  contest_web_presets_loaded = false;
-  contest_web_pending_save = NULL;
+  contest_memdiag("MAKEDUPE before");
+  contest_web_presets_loaded=false;
+  contest_web_pending_save=NULL;
   load_contest_web_presets();
-  if (console)
-    console->printf("MAKEDUPE CONTEST file cache refreshed: %u bytes\n",
-                    (unsigned int)contest_web_file_cache_len);
+  contest_memdiag("MAKEDUPE masks loaded");
 }
+void finish_contest_runtime_presets() { contest_memdiag("MAKEDUPE finished"); }
 
 static bool save_contest_web_presets() {
   if (SD.cardType() == CARD_NONE) {
@@ -2492,6 +2521,10 @@ static bool save_contest_web_presets() {
     return false;
   }
   load_contest_web_presets();
+  if (!contest_web_file_loaded && SD.exists(CONTEST_PRESET_FILE)) {
+    set_contest_web_status("save refused: CONTEST.TXT not completely readable");
+    return false;
+  }
   const char *tmp_name = "/CONTEST.NEW";
   const char *bak_name = "/CONTEST.BAK";
   if (SD.exists(tmp_name)) SD.remove(tmp_name);
@@ -2501,42 +2534,57 @@ static bool save_contest_web_presets() {
     return false;
   }
 
-  // Rewrite from the cached file image.  Preserve comments, history and all
-  // unrelated presets; replace only the pending preset and the two slot lines.
-  size_t pos = 0;
-  while (pos < contest_web_file_cache_len) {
-    size_t end = pos;
-    while (end < contest_web_file_cache_len && contest_web_file_cache[end] != '\n') ++end;
-    size_t line_len = end - pos;
-    if (line_len && contest_web_file_cache[pos + line_len - 1] == '\r') --line_len;
-    const char *line = contest_web_file_cache + pos;
-    bool skip =
-        (line_len >= 12 && memcmp(line, "#USER_SLOT1=", 12) == 0) ||
-        (line_len >= 12 && memcmp(line, "#USER_SLOT2=", 12) == 0);
-    if (!skip && contest_web_pending_save) {
-      size_t tab = 0;
-      while (tab < line_len && line[tab] != '\t') ++tab;
-      if (tab > 0 && tab < line_len &&
-          web_span_equals_ignore_case(line, tab, contest_web_pending_save->name))
-        skip = true;
+  // Stream old rows to a temporary file. Never replace the original on a
+  // read/write error or unsupported row; no total-file-size limit.
+  File in=SD.open(CONTEST_PRESET_FILE,FILE_READ);
+  bool copy_ok=!!in || !SD.exists(CONTEST_PRESET_FILE);
+  if (in) {
+    char line[CONTEST_ROW_BYTES]; size_t len; int rc;
+    while ((rc=read_contest_row(in,line,sizeof(line),len))!=0) {
+      if (rc<0) {copy_ok=false;break;}
+      if (len && line[len-1]=='\r') --len;
+      bool skip=(len>=12 && (!memcmp(line,"#USER_SLOT1=",12) || !memcmp(line,"#USER_SLOT2=",12)));
+      if (!skip && contest_web_pending_save) {
+        const char *tab=(const char*)memchr(line,'\t',len);
+        if (tab && web_span_equals_ignore_case(line,tab-line,contest_web_pending_save->name)) skip=true;
+      }
+      if (!skip && (out.write((const uint8_t*)line,len)!=len || out.write((uint8_t)'\n')!=1)) {copy_ok=false;break;}
     }
-    if (!skip) {
-      out.write((const uint8_t *)line, line_len);
-      out.write((uint8_t)'\n');
-    }
-    pos = end < contest_web_file_cache_len ? end + 1 : end;
+    in.close();
+  }
+  if (!copy_ok) {
+    out.close(); SD.remove(tmp_name);
+    contest_web_pending_save=NULL;
+    set_contest_web_status("save refused: preset read/write error or oversized row");
+    return false;
   }
   out.printf("#USER_SLOT1=%s\n#USER_SLOT2=%s\n",
              contest_web_user_slot[0], contest_web_user_slot[1]);
   if (contest_web_pending_save) {
     const ContestWebPreset &p = *contest_web_pending_save;
-    out.printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
+    out.printf("%s\t%s\t%s\t%s\t%s\t%s\t%d",
                p.name, p.f1, p.f2, p.f3, p.f5, p.exch,
                p.dupe_separate ? 1 : 0);
+    if (p.extended) {
+      for (int i=0;i<3;++i) out.printf("\t%s",p.extra_cw[i]);
+      for (int i=0;i<N_CWMSG;++i) out.printf("\t%s",p.rtty[i]);
+    }
+    out.println();
   }
   out.flush();
+  const bool write_failed = out.getWriteError() != 0;
   out.close();
+  if (write_failed) {
+    SD.remove(tmp_name);
+    set_contest_web_status("save refused: preset write error");
+    return false;
+  }
 
+  if (!SD.exists(CONTEST_PRESET_FILE) && SD.exists(bak_name)) {
+    SD.remove(tmp_name);
+    set_contest_web_status("save refused: recover CONTEST.BAK first");
+    return false;
+  }
   if (SD.exists(bak_name)) SD.remove(bak_name);
   if (SD.exists(CONTEST_PRESET_FILE) &&
       !SD.rename(CONTEST_PRESET_FILE, bak_name)) {
@@ -2551,30 +2599,50 @@ static bool save_contest_web_presets() {
   }
   if (SD.exists(bak_name)) SD.remove(bak_name);
 
-  // Refresh the raw snapshot immediately so subsequent lookups see the save.
-  if (!read_contest_file_into_cache()) {
-    set_contest_web_status(String("save succeeded, but cannot cache ") + CONTEST_PRESET_FILE);
-    return false;
-  }
-  contest_web_pending_save = NULL;
-  set_contest_web_status(String("saved and cached ") + CONTEST_PRESET_FILE + " (" +
-                         String(contest_web_file_cache_len) + " bytes)");
+  contest_web_pending_save=NULL;
+  contest_web_presets_loaded=false;
+  load_contest_web_presets();
+  set_contest_web_status(String("saved ")+CONTEST_PRESET_FILE+" ("+String(contest_web_file_size)+" bytes)");
   return true;
 }
 
-bool save_contest_runtime_preset(const char *contest_name) {
-  if (!contest_name || !*contest_name || !plogw) return false;
-  ContestWebPreset *p = find_contest_web_preset(contest_name, true);
-  if (!p) return false;
-
+static void capture_contest_messages(ContestWebPreset &value) {
+  ContestWebPreset *p = &value;
   copy_web_span(p->f1, sizeof(p->f1), plogw->cw_msg[0] + 2, strlen(plogw->cw_msg[0] + 2));
   copy_web_span(p->f2, sizeof(p->f2), plogw->cw_msg[1] + 2, strlen(plogw->cw_msg[1] + 2));
   copy_web_span(p->f3, sizeof(p->f3), plogw->cw_msg[2] + 2, strlen(plogw->cw_msg[2] + 2));
   copy_web_span(p->f5, sizeof(p->f5), plogw->cw_msg[4] + 2, strlen(plogw->cw_msg[4] + 2));
   copy_web_span(p->exch, sizeof(p->exch), plogw->sent_exch + 2, strlen(plogw->sent_exch + 2));
   p->dupe_separate = plogw->mask == CW_PH_DUPE_OK;
+  p->extended = true;
+  const int extra[] = {3,5,6};
+  for (int i=0;i<3;++i)
+    copy_web_span(p->extra_cw[i], sizeof(p->extra_cw[i]), plogw->cw_msg[extra[i]]+2,
+                  strlen(plogw->cw_msg[extra[i]]+2));
+  for (int i=0;i<N_CWMSG;++i)
+    copy_web_span(p->rtty[i], sizeof(p->rtty[i]), plogw->rtty_msg[i]+2,
+                  strlen(plogw->rtty_msg[i]+2));
+}
+
+bool save_contest_runtime_preset(const char *contest_name) {
+  if (!contest_name || !*contest_name || !plogw) return false;
+  // The history writer also modifies CONTEST.TXT; refresh before rewriting.
+  contest_web_presets_loaded = false;
+  ContestWebPreset *p = find_contest_web_preset(contest_name, true);
+  if (!p) return false;
+  capture_contest_messages(*p);
   contest_web_pending_save = p;
   return save_contest_web_presets();
+}
+
+bool save_selected_contest_messages() {
+  if (user_md_contest_loading()) return false;
+  const char *name = confirmed_contest_name();
+  if (!name) {
+    capture_default_contest_messages();
+    return save_settings("") != 0;
+  }
+  return save_contest_runtime_preset(name);
 }
 
 static void set_current_contest_messages(const ContestWebPreset &p) {
@@ -2588,12 +2656,28 @@ static void set_current_contest_messages(const ContestWebPreset &p) {
   plogw->cw_msg[4][1] = strlen(plogw->cw_msg[4] + 2);
   strlcpy(plogw->sent_exch + 2, p.exch, LEN_SENT_EXCH_WINDOW + 1);
   plogw->sent_exch[1] = strlen(plogw->sent_exch + 2);
+  if (p.extended) {
+    const int extra[] = {3,5,6};
+    for (int i=0;i<3;++i) {
+      char *dst=plogw->cw_msg[extra[i]];
+      strlcpy(dst+2,p.extra_cw[i],LEN_CWMSG_WINDOW+1);
+      dst[1]=strlen(dst+2);
+    }
+    for (int i=0;i<N_CWMSG;++i) {
+      char *dst=plogw->rtty_msg[i];
+      strlcpy(dst+2,p.rtty[i],LEN_CWMSG_WINDOW+1);
+      dst[1]=strlen(dst+2);
+    }
+  }
 }
 
 bool apply_contest_runtime_preset(const char *contest_name) {
   if (!contest_name || !*contest_name || !plogw) return false;
+  if (!contest_defaults_valid) capture_default_contest_messages();
+  set_current_contest_messages(contest_defaults);
+  if (!strcasecmp(contest_name,"NOMULTI")) return true;
   ContestWebPreset *p = find_contest_web_preset(contest_name, false);
-  if (!p) return false;
+  if (!p) return false; // default messages already applied
   set_current_contest_messages(*p);
   return true;
 }
@@ -2602,17 +2686,27 @@ bool get_contest_runtime_sent_exch(const char *contest_name,
                                    char *out, size_t out_size) {
   if (out && out_size) out[0] = '\0';
   if (!contest_name || !*contest_name || !out || out_size == 0) return false;
-  ContestWebPreset *p = find_contest_web_preset(contest_name, false);
-  if (!p) return false;
-  strlcpy(out, p->exch, out_size);
+  load_contest_web_presets();
+  if (!contest_exch_cached || strcasecmp(contest_exch_name,contest_name)) {
+    ContestWebPreset *p=find_contest_web_preset(contest_name,false);
+    contest_exch_found=p!=NULL;
+    strlcpy(contest_exch_name,contest_name,sizeof(contest_exch_name));
+    strlcpy(contest_exch_value,p?p->exch:"",sizeof(contest_exch_value));
+    contest_exch_cached=true;
+  }
+  if (!contest_exch_found) return false;
+  strlcpy(out,contest_exch_value,out_size);
   return true;
 }
 
 bool get_contest_runtime_dupe_mask(const char *contest_name, int *mask) {
   if (!contest_name || !*contest_name || !mask) return false;
-  ContestWebPreset *p = find_contest_web_preset(contest_name, false);
-  if (!p) return false;
-  *mask = p->dupe_separate ? CW_PH_DUPE_OK : CW_PH_DUPE_NG;
+  load_contest_web_presets();
+  uint8_t id=user_md_runtime_id(contest_name,false);
+  if (id<USER_MD_RUNTIME_ID_FIRST || id>USER_MD_RUNTIME_ID_LAST) return false;
+  uint8_t value=contest_user_masks[id-USER_MD_RUNTIME_ID_FIRST];
+  if (!value) return false;
+  *mask=value==2 ? CW_PH_DUPE_OK : CW_PH_DUPE_NG;
   return true;
 }
 
@@ -2630,6 +2724,7 @@ static bool update_preset_from_request(AsyncWebServerRequest *request, const cha
   AsyncWebParameter *exch = contest_request_param(request, "exch");
   AsyncWebParameter *dupe_separate = contest_request_param(request, "dupe_separate");
   if (!f1 || !f2 || !f3 || !f5 || !exch) return false;
+  contest_web_presets_loaded = false;
   ContestWebPreset *p = find_contest_web_preset(name, true);
   if (!p) return false;
   copy_web_value(p->f1, sizeof(p->f1), f1->value());
@@ -2775,7 +2870,8 @@ static void setupContestPageHandler() {
         auto build_row=[&](){
           int id=contest_definition_id(state->index); const char *name=contest_definition_name(state->index);
           bool current=plogw->contest_id==id && strcasecmp(plogw->contest_name+2,name)==0;
-          ContestWebPreset *p=find_contest_web_preset(name,false);
+          ContestWebPreset *p=id==0 ? NULL : find_contest_web_preset(name,false);
+          if (!p && contest_defaults_valid) p=&contest_defaults;
           const char *f1=p?p->f1:plogw->cw_msg[0]+2,*f2=p?p->f2:plogw->cw_msg[1]+2,*f3=p?p->f3:plogw->cw_msg[2]+2,*f5=p?p->f5:plogw->cw_msg[4]+2,*ex=p?p->exch:plogw->sent_exch+2;
           bool dupe=contest_definition_mask(state->index)==CW_PH_DUPE_OK; size_t n=0; state->row[0]=0;
           char a[160];
@@ -2853,12 +2949,28 @@ static void setupContestPageHandler() {
     console->printf("WEB CONTEST: built-in id=%d name=%s\n", id, contest_definition_name(index));
     ContestWebPreset *p=NULL;
     if(!update_preset_from_request(request,contest_definition_name(index),&p)){set_contest_web_status(String("request rejected: missing preset values for ")+contest_definition_name(index));request->send(400,"text/plain",contest_web_last_status);return;}
+    // NOMULTI is the shared settings.txt default, not an independent preset.
+    if (id == 0) {
+      if (!contest_defaults_valid) capture_default_contest_messages();
+      ContestWebPreset updated = contest_defaults;
+      strlcpy(updated.f1,p->f1,sizeof(updated.f1));
+      strlcpy(updated.f2,p->f2,sizeof(updated.f2));
+      strlcpy(updated.f3,p->f3,sizeof(updated.f3));
+      strlcpy(updated.f5,p->f5,sizeof(updated.f5));
+      strlcpy(updated.exch,p->exch,sizeof(updated.exch));
+      contest_defaults = updated;
+      contest_web_pending_save = NULL;
+      plogw->contest_id=0; set_contest_id();
+      contest_entry_set_single(plogw->contest_name+2);
+      if (!save_settings("")) {request->send(500,"text/plain","Default settings save failed");return;}
+      request->redirect(request->hasParam("lang") && request->getParam("lang")->value().equalsIgnoreCase("ja") ? "/contests?lang=ja" : "/contests?lang=en");
+      return;
+    }
     console->println("WEB CONTEST: preset values received; saving");
     if(!save_contest_web_presets()){request->send(500,"text/plain",contest_web_last_status);return;}
     console->println("WEB CONTEST: preset saved; applying contest");
     plogw->contest_id=id; set_contest_id();
     contest_entry_set_single(plogw->contest_name + 2);
-    set_current_contest_messages(*p);
     upd_display_info_contest_settings(so2r.radio_selected());
     set_contest_web_status(String("selected ") + (plogw->contest_name+2) + ", F2=\"" + (plogw->cw_msg[1]+2) + "\", EXCH=\"" + (plogw->sent_exch+2) + "\"");
     request->redirect(request->hasParam("lang") && request->getParam("lang")->value().equalsIgnoreCase("ja") ? "/contests?lang=ja" : "/contests?lang=en");
@@ -2875,17 +2987,19 @@ static void setupContestPageHandler() {
     String filename=filename_param->value(); filename.toUpperCase();
     if(!valid_web_user_md_basename(filename)){set_contest_web_status(String("User request rejected: invalid filename ")+filename);request->send(400,"text/plain",contest_web_last_status);return;}
     if(user_md_contest_loading()){request->send(409,"text/plain","Another User contest is still loading");return;}
+    if (!SD.exists((String("/")+filename+".MD").c_str())) {request->send(404,"text/plain","User MD file not found");return;}
     String contestName=String("User")+filename;
     ContestWebPreset *p=NULL;
     if(!update_preset_from_request(request,contestName.c_str(),&p)){request->send(400,"text/plain","Missing or invalid preset values");return;}
     strlcpy(contest_web_user_slot[slot],filename.c_str(),sizeof(contest_web_user_slot[slot]));
     if(!save_contest_web_presets()){request->send(500,"text/plain",contest_web_last_status);return;}
+    const bool separate = p->dupe_separate;
     strncpy(plogw->contest_name+2,contestName.c_str(),LEN_CONTEST_NAME); plogw->contest_name[2+LEN_CONTEST_NAME]='\0';
+    set_user_md_fallback_dupe_mask(separate ? CW_PH_DUPE_OK : CW_PH_DUPE_NG);
+    plogw->contest_id = USER_MD_CONTEST_ID;
+    set_contest_id();
     contest_entry_set_single(plogw->contest_name + 2);
-    set_current_contest_messages(*p);
     upd_display_info_contest_settings(so2r.radio_selected());
-    set_user_md_fallback_dupe_mask(p->dupe_separate ? CW_PH_DUPE_OK : CW_PH_DUPE_NG);
-    if(!start_user_md_contest(plogw->contest_name+2)){set_contest_web_status(String("saved preset, but failed to start loading /")+filename+".MD");request->send(400,"text/plain",contest_web_last_status);return;}
     set_contest_web_status(String("saved preset and started loading /")+filename+".MD, F2=\""+(plogw->cw_msg[1]+2)+"\", EXCH=\""+(plogw->sent_exch+2)+"\"");
     request->redirect(request->hasParam("lang") && request->getParam("lang")->value().equalsIgnoreCase("ja") ? "/contests?lang=ja" : "/contests?lang=en");
   });
@@ -2950,7 +3064,7 @@ void setupSettingsPageHandler() {
       size_t offset = 0;
       size_t length = 0;
       size_t display_pos = 0;
-      char line[384];
+      char line[512];
       char lifetime[16];
       uint32_t trace_id = 0;
       size_t trace_total = 0;
@@ -3053,11 +3167,27 @@ void setupSettingsPageHandler() {
                 case Callsign: attr = pattern_both; break;
                 case Nospace: attr = pattern_no_space; break;
                 }
+                char ssid_html[LEN_WIFI_SSID_WINDOW * 6 + 1];
+                const char *field_value = i == 6 ? "" : pwin_index(i) + 2;
+                if (i == 5) {
+                  size_t used = 0;
+                  for (size_t k = 0; k < LEN_WIFI_SSID_WINDOW && field_value[k]; ++k) {
+                    const char ch = field_value[k];
+                    const char *entity = ch == '&' ? "&amp;" : ch == '"' ? "&quot;" :
+                                         ch == '<' ? "&lt;" : ch == '>' ? "&gt;" : nullptr;
+                    if (entity) {
+                      size_t len = strlen(entity);
+                      memcpy(ssid_html + used, entity, len); used += len;
+                    } else ssid_html[used++] = ch;
+                  }
+                  ssid_html[used] = 0;
+                  field_value = ssid_html;
+                }
                 const int n = snprintf(state->line, sizeof(state->line),
                                        example_input_html,
-                                       i, pwin_name_index(i), i, i,
-                                       pwin_index(i) + 2,
-                                       pwin_index(i)[0] - 1, attr, i);
+                                       i, pwin_name_index(i), i == 6 ? "password" : "text", i, i,
+                                       field_value,
+                                       (i == 5 || i == 6) ? pwin_index(i)[0] : pwin_index(i)[0] - 1, attr, i);
                 state->length = n > 0
                     ? ((size_t)n < sizeof(state->line)
                        ? (size_t)n : sizeof(state->line) - 1)
@@ -3176,6 +3306,7 @@ void setupSettingsPageHandler() {
                                        example_input_html,
                                        state.rig_index,
                                        rig_label,
+                                       "text",
                                        state.rig_index,
                                        state.rig_index,
                                        spec_buf,
@@ -3417,14 +3548,13 @@ void setupSettingsPageHandler() {
           }
 
           char *field = pwin_index(index);
-          const size_t capacity = field[0] - 1;
+          const size_t capacity = (index == 5 || index == 6) ? field[0] : field[0] - 1;
           strlcpy(field + 2, value.c_str(), capacity + 1);
           field[1] = strlen(field + 2);
           // Settings page indices: 5=Sent EXCH, 10..16=CW F1..F7.
-          if (index == 5 || (index >= 10 && index < 10 + N_CWMSG)) {
-            if (plogw->contest_id != 0 && plogw->contest_name[2])
-              save_contest_runtime_preset(plogw->contest_name + 2);
-            if (!save_settings("")) {
+          if (index == 5 || (index >= 10 && index < 10 + N_CWMSG) ||
+              (index >= 30 && index < 30 + N_CWMSG)) {
+            if (!save_selected_contest_messages()) {
               request->send(500, "text/plain", "Settings save failed");
               return;
             }

@@ -420,8 +420,7 @@ void init_logwindow() {
 
   // set default values
   strcpy(plogw->hostname+2,"dvplogger");  
-  strcpy(plogw->wifi_ssid+2,"testap");
-  strcpy(plogw->wifi_passwd+2,"testtest");
+  // Wi-Fi fields are initialized from the saved preference, not dummy credentials.
 
 
   strcpy(plogw->sent_exch + 2, "11");   // sent_exch describe rule of the sent exchange including power code, and frequency dependent 

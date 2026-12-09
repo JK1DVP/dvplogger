@@ -24,6 +24,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Arduino.h"
+#include "esp_heap_caps.h"
 #include "decl.h"
 #include "variables.h"
 #include "main.h"
@@ -235,6 +236,7 @@ void delete_on_freq_entry_bandmap()
   plogw->ostream->println("delete_on_freq_entry_bandmap() called");
   struct radio *radio;
   radio = so2r.radio_selected();
+  if (radio->f_freqchange_pending) return; // do not delete a preview entry
   if (radio->bandid_bandmap <= 0) return;
   if (radio->bandid_bandmap >= N_BAND) return;
   int idx;
@@ -580,6 +582,9 @@ struct BandmapDupePendingQuery {
 
 static BandmapDupePendingQuery bandmap_dupe_pending_query;
 static bool bandmap_dupe_rebuild_hold = false;
+static unsigned int bandmap_alloc_failures = 0;
+static uint32_t bandmap_rebuild_started_ms = 0;
+static uint32_t bandmap_last_resolved_ms = 0;
 // Avoid rescanning every bandmap on every main-loop pass when there is no
 // background DUPE work.  This flag is raised only when DUPE_PENDING entries
 // are actually created (cluster input or a full MAKEDUPE recheck).
@@ -594,6 +599,7 @@ bool bandmap_dupe_rebuild_active() {
 
 static void bandmap_dupe_resolved() {
   bandmap_disp.f_update = 1;
+  bandmap_last_resolved_ms = millis();
   if (!bandmap_dupe_recheck_tracking) return;
   ++bandmap_dupe_recheck_resolved;
   if ((bandmap_dupe_recheck_resolved % 32U) == 0U)
@@ -621,12 +627,59 @@ static unsigned int count_bandmap_dupe_pending() {
   return count;
 }
 
+static unsigned int count_bandmap_spots() {
+  unsigned int total = 0;
+  for (int b = 0; b < N_BAND - 1; ++b) {
+    const struct bandmap &bm = bandmap[b];
+    for (int i = 0; i < bm.nentry; ++i)
+      if (bm.entry[i].station[0]) ++total;
+  }
+  return total;
+}
+
+void bandmap_status(Print *out) {
+  if (!out) return;
+  out->println("Band   Alloc Spots Worked Pending Eligible");
+  for (int b = 0; b < N_BAND; ++b) {
+    const struct bandmap &bm = bandmap[b];
+    unsigned int spots = 0, worked = 0, pending = 0, eligible = 0;
+    for (int i = 0; i < bm.nentry; ++i) {
+      const struct bandmap_entry &e = bm.entry[i];
+      if (!e.station[0]) continue;
+      ++spots;
+      if (e.flag & BANDMAP_ENTRY_FLAG_WORKED) ++worked;
+      if (e.flag & BANDMAP_ENTRY_FLAG_DUPE_PENDING) ++pending;
+      if (!(e.flag & (BANDMAP_ENTRY_FLAG_WORKED | BANDMAP_ENTRY_FLAG_DUPE_PENDING))) ++eligible;
+    }
+    out->printf("%-5s %5d %5u %6u %7u %8u\n", bandid_str[b], bm.nentry,
+                spots, worked, pending, eligible);
+  }
+  out->printf("DUPE hold=%u work=%u query=%u tracking=%u resolved=%u pending=%u web_busy=%u remote_busy=%u backend=%s\n",
+              (unsigned)bandmap_dupe_rebuild_hold, (unsigned)bandmap_dupe_work_pending,
+              (unsigned)bandmap_dupe_pending_query.active, (unsigned)bandmap_dupe_recheck_tracking,
+              bandmap_dupe_recheck_resolved, count_bandmap_dupe_pending(),
+              (unsigned)web_op_precheck_busy(), (unsigned)dupechk_remote_query_pending(),
+              dupechk && dupechk->dupechk_at == 1 ? "SUB" : "MAIN");
+  out->printf("rebuild_age_ms=%lu last_resolve_age_ms=%lu alloc_failures=%u\n",
+              (unsigned long)(bandmap_dupe_rebuild_hold ? millis() - bandmap_rebuild_started_ms : 0),
+              (unsigned long)(bandmap_dupe_recheck_tracking ? millis() - bandmap_last_resolved_ms : 0),
+              bandmap_alloc_failures);
+  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  out->printf("internal=%u min=%u largest=%u psram=%u\n",
+              (unsigned)heap_caps_get_free_size(caps),
+              (unsigned)heap_caps_get_minimum_free_size(caps),
+              (unsigned)heap_caps_get_largest_free_block(caps),
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 void bandmap_dupe_rebuild_begin() {
   // A MAKEDUPE rebuild changes the authoritative contest context.  Hide all
   // existing spots until the rebuilt database can evaluate them again.
   dupechk_background_exact_cancel();
   bandmap_dupe_pending_query = BandmapDupePendingQuery{};
   bandmap_dupe_rebuild_hold = true;
+  bandmap_rebuild_started_ms = millis();
+  bandmap_last_resolved_ms = bandmap_rebuild_started_ms;
   bandmap_dupe_recheck_tracking = true;
   bandmap_dupe_recheck_resolved = 0;
   bandmap_dupe_pending_notify();
@@ -643,18 +696,17 @@ void bandmap_dupe_rebuild_begin() {
     }
   }
   bandmap_disp.f_update = 1;
-  if (verbose & 16384)
-    console->printf("[BANDMAP-DUPE] RECHECK-BEGIN cid=%u mask=0x%02X pending=%u hold=1\n",
+  console->printf("[BANDMAP-DUPE] RECHECK-BEGIN cid=%u mask=0x%02X pending=%u spots=%u hold=1\n",
                     (unsigned)current_contest_dupe_id(),
-                    (unsigned)plogw->mask, queued);
+                    (unsigned)plogw->mask, queued, count_bandmap_spots());
 }
 
 void bandmap_dupe_rebuild_end() {
   bandmap_dupe_rebuild_hold = false;
-  if (verbose & 16384)
-    console->printf("[BANDMAP-DUPE] RECHECK-READY cid=%u mask=0x%02X pending=%u hold=0\n",
+  console->printf("[BANDMAP-DUPE] RECHECK-READY cid=%u mask=0x%02X pending=%u spots=%u elapsed_ms=%lu hold=0\n",
                     (unsigned)current_contest_dupe_id(),
-                    (unsigned)plogw->mask, count_bandmap_dupe_pending());
+                    (unsigned)plogw->mask, count_bandmap_dupe_pending(), count_bandmap_spots(),
+                    (unsigned long)(millis() - bandmap_rebuild_started_ms));
 }
 
 static struct bandmap_entry *find_bandmap_dupe_pending_snapshot() {
@@ -850,12 +902,16 @@ void pick_entry_bandmap() {
 
   /* Entry focus follows the radio that was actually QSYed for S&P. */
   so2r.change_focused_radio(target_radio_idx);
+  // Show the selected target immediately, rather than waiting for CAT
+  // confirmation and the interval/DUPE-aware display scheduler.
+  upd_display_bandmap();
 }
 
 // bandmap でオンフレのcallsign を、取り込み。
 void pick_onfreq_station() {
   struct radio *radio;
   radio = so2r.radio_selected();
+  if (radio->f_freqchange_pending) return; // preview is not a confirmed frequency
   if (bandmap_disp.f_onfreq) {  // onfreq station exists
     // pick up onfreq station
     set_callsign_and_request_dupe(radio, bandmap_disp.on_freq_station, true);
@@ -953,86 +1009,44 @@ int search_bandmap_allband(int bandid, char *stn, int md) {
 
 
 
-int new_entry_bandmap(int bandid,int nmax) {
-  // Without PSRAM, keep only a small working set.  The display and core
-  // logging functions remain available while cluster history is truncated.
+int new_entry_bandmap(int bandid, int nmax) {
   if (f_low_memory_mode && nmax > 40) nmax = 40;
-  int idx;
-  idx = bandid - 1;
-  if (bandid < 0) return -1;
-  //  if (bandid >= N_BAND) return -1;
-  if (bandid > N_BAND) return -1;  
-  int i;
-  // search released entry
-  console->print("new_entry_bandmap() band idx=");
-  console->println(idx);
-  for (i = 0; i < bandmap[idx].nentry; i++) {
-    if (bandmap[idx].entry[i].station[0] == '\0') {
-      // found
-      if (verbose & 16) {
-        plogw->ostream->print("bandmap entry found:");
-        plogw->ostream->println(i);
-      }
-      return i;
-    }
+  if (bandid < 1 || bandid > N_BAND) return -1;
+  struct bandmap &bm = bandmap[bandid - 1];
+  for (int i = 0; i < bm.nentry; ++i) {
+    if (!bm.entry[i].station[0]) return i;
   }
-  // not found
-  // allocate by expanding size
-  int nentry_prev;
-  nentry_prev = bandmap[idx].nentry;
-  if (verbose & 16) {
-    plogw->ostream->print("nentry_prev:");
-    plogw->ostream->println(nentry_prev);
-  }
-  
+  const int old_count = bm.nentry;
   const int grow = f_low_memory_mode ? 10 : 50;
-  if (bandmap[idx].nentry + grow > nmax) {
-    // exceed allowed number of entries
-    return -1;  // unsuccessful allocation
-  }
-    
-  bandmap[idx].nentry += grow;
-  // bandmap[idx].nentry += 5; // make it smaller increment to debug
+  if (old_count >= nmax) return -1;
+  const int new_count = old_count + (grow < nmax - old_count ? grow : nmax - old_count);
+  const size_t bytes = sizeof(struct bandmap_entry) * (size_t)new_count;
+  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  const size_t free_before = heap_caps_get_free_size(caps);
+  const size_t largest_before = heap_caps_get_largest_free_block(caps);
   struct bandmap_entry *p;
-#if JK1DVPLOG_HWVER == 1
-  const size_t bm_free_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-  const size_t bm_largest_before = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-  const size_t bm_bytes = sizeof(struct bandmap_entry) * (size_t)bandmap[idx].nentry;
-#endif
-  //  p = (struct bandmap_entry *)realloc(bandmap[idx].entry, sizeof(struct bandmap_entry) * bandmap[idx].nentry); // original
-  //#ifdef PSRAM_EXISTS
   if (f_spiram) {
-  //  if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)>sizeof(struct bandmap_entry) * bandmap[idx].nentry ) {
-  p = (struct bandmap_entry *)heap_caps_realloc(bandmap[idx].entry, sizeof(struct bandmap_entry) * bandmap[idx].nentry,MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); // try to allocate from heap
-  //  p = (struct bandmap_entry *)realloc(bandmap[idx].entry, sizeof(struct bandmap_entry) * bandmap[idx].nentry); // original    
-  //  } else {
-  //#else
+    p = (struct bandmap_entry *)heap_caps_realloc(bm.entry, bytes,
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   } else {
-    p = (struct bandmap_entry *)realloc(bandmap[idx].entry, sizeof(struct bandmap_entry) * bandmap[idx].nentry); // original    
-  //  }
-    //#endif
+    p = (struct bandmap_entry *)realloc(bm.entry, bytes);
   }
-#if JK1DVPLOG_HWVER == 1
-  const size_t bm_free_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-  const size_t bm_largest_after = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-  console->printf("BANDMAP-ALLOC idx=%d entry=%d->%d esz=%u bytes=%u free=%u->%u largest=%u->%u %s\n",
-                  idx,nentry_prev,bandmap[idx].nentry,(unsigned)sizeof(struct bandmap_entry),
-                  (unsigned)bm_bytes,(unsigned)bm_free_before,(unsigned)bm_free_after,
-                  (unsigned)bm_largest_before,(unsigned)bm_largest_after,p ? "OK" : "FAIL");
-#endif
-  if (p != NULL) {
-    // success reallocation
-    if (verbose & 16) plogw->ostream->println(" realloc ok ");
-    bandmap[idx].entry = p;
-    for (int i = nentry_prev; i < bandmap[idx].nentry; i++) {
-      // initialize reallocated portion
-      init_bandmap_entry(bandmap[idx].entry + i);
-    }
-    return nentry_prev;
+  // realloc failure leaves both the old pointer and its capacity valid.
+  if (p) {
+    bm.entry = p;
+    for (int i = old_count; i < new_count; ++i) init_bandmap_entry(p + i);
+    bm.nentry = new_count;
   } else {
-    if (!plogw->f_console_emu) plogw->ostream->println("realloc failed");
-    return -1;  // unsuccessful allocation
+    ++bandmap_alloc_failures;
   }
+  if (!p || (verbose & 16)) {
+    console->printf("BANDMAP-ALLOC idx=%d entry=%d->%d requested=%d bytes=%u free=%u->%u largest=%u->%u %s\n",
+                    bandid - 1, old_count, bm.nentry, new_count, (unsigned)bytes,
+                    (unsigned)free_before, (unsigned)heap_caps_get_free_size(caps),
+                    (unsigned)largest_before, (unsigned)heap_caps_get_largest_free_block(caps),
+                    p ? "OK" : "FAIL");
+  }
+  return p ? old_count : -1;
 }
 
 
@@ -1272,7 +1286,7 @@ void upd_display_bandmap_show_entry(struct bandmap_entry *p, int count, int band
   int iy;
   if (count < 0) {
     // on-freq
-    c = ' ';
+    c = so2r.radio_selected()->f_freqchange_pending ? '?' : ' ';
     iy = 0;
   } else {
     // check cursor position

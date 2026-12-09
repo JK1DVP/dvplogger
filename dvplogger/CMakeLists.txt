@@ -17,6 +17,6 @@ endif()
 
 set(EXTRA_COMPONENT_DIRS components/esp-serial-flasher)
 
-set(PROJECT_VER "0.1.5")
+set(PROJECT_VER "0.1.6")
 project(dvplogger-hw${JK1DVPLOG_HWVER})
 

@@ -330,6 +330,7 @@ main{max-width:1020px;margin:20px auto;padding:0 16px 42px}.tabs{display:flex;ga
  <button type="button" id="tabBle" role="tab" aria-selected="false" onclick="showTab('ble')">BLE HID <span class="tag">試験中</span></button>
 </div>
 <p id="notice" role="status" aria-live="polite"></p>
+ <div class="panel"><h2>自動再接続</h2><div class="status" id="auto">状態を取得中...</div><div class="row"><button class="primary" onclick="request('/api/ble/classic/auto?enabled=1','自動再接続を有効化しました')">Enable</button><button onclick="request('/api/ble/classic/auto?enabled=0','自動再接続を無効化しました')">Disable</button><button onclick="request('/api/ble/classic/auto/status','状態照会を送信しました')">Refresh status</button></div><p class="muted">Classic / BLE共通設定です。最後に接続に成功したHID機器1台を対象とします。設定はSUBCPUのNVSに保持されます。手動切断すると再接続は一時停止します。</p></div>
 <section id="classicPane" role="tabpanel">
  <div class="panel"><h2>Classic HID 接続状態</h2><div class="status" id="conn">接続状態を取得中...</div><p class="muted">iCleverなどのBluetooth Classicキーボードはこちらを使用します。接続・切断状態は両方式で共有します。</p>
  <div class="row"><button onclick="request('/api/ble/disconnect','切断を要求しました')">Disconnect</button><button onclick="refreshAll()">Refresh</button></div></div>
@@ -338,7 +339,7 @@ main{max-width:1020px;margin:20px auto;padding:0 16px 42px}.tabs{display:flex;ga
  <div id="classicScan" class="muted" aria-live="polite">探索状態を取得中...</div>
  <div class="scroll"><table><thead><tr><th>機器名</th><th>RSSI</th><th>MACアドレス</th><th>操作</th></tr></thead><tbody id="classicRows"><tr><td colspan="4">読み込み中...</td></tr></tbody></table></div>
  <p class="muted">Rename は表示名をMAIN CPUのNVSへ保存します。Forget はBluetoothのボンド情報を削除します。PIN入力を求める機器では追加対応が必要な場合があります。</p></div>
- <div class="panel"><h2>自動再接続</h2><div class="status" id="auto">状態を取得中...</div><div class="row"><button class="primary" onclick="request('/api/ble/classic/auto?enabled=1','自動再接続を有効化しました')">Enable</button><button onclick="request('/api/ble/classic/auto?enabled=0','自動再接続を無効化しました')">Disable</button><button onclick="request('/api/ble/classic/auto/status','状態照会を送信しました')">Refresh status</button></div><p class="muted">最後に接続したClassic HIDキーボードを対象とします。設定はSUBCPUのNVSに保持されます。手動切断すると再接続は一時停止します。</p></div>
+
  <div class="panel"><details><summary>詳細操作・診断</summary><h3>MACアドレスを直接指定</h3><div class="row"><input id="mac" aria-label="Classic MAC address" placeholder="AA:BB:CC:DD:EE:FF" maxlength="17"><button onclick="connectMac()">Connect MAC</button></div><h3>コンソールコマンド</h3><p class="muted"><code>BTSCAN</code> / <code>BTLIST</code> / <code>BTAUTOSTATUS</code> / <code>BTFNLOCKSTATUS</code> / <code>BTFNLOCKON</code> / <code>BTFNLOCKOFF</code>。Fn Lock変換はiCleverの指定MACのみに適用されます。キーデバッグは <code>keydebug 1</code> / <code>keydebug 0</code>、HID生レポートは <code>BTRAWON</code> / <code>BTRAWOFF</code>。</p><p class="muted">Fn Lock設定やHID診断の状態はこの画面では表示しません。MAINコンソールで確認してください。</p></details></div>
 </section>
 <section id="blePane" role="tabpanel" class="hidden">
@@ -359,21 +360,22 @@ function renderRows(tbody,items,selected,classic){tbody.replaceChildren();if(!it
 function rename(x){const name=prompt('表示名（空欄で登録名を削除）: '+x.address,x.name||'');if(name!==null)request('/api/ble/classic/name?mac='+encodeURIComponent(x.address)+'&name='+encodeURIComponent(name),'表示名を更新しました');}
 function forget(x){if(confirm(x.address+' のBluetoothボンド情報を削除しますか？接続中なら先に切断してください。'))request('/api/ble/classic/forget?mac='+encodeURIComponent(x.address),'Forgetを要求しました');}
 function connectMac(){const mac=$('mac').value.trim();if(!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac)){notice('MACアドレス形式が正しくありません',true);return;}request('/api/ble/classic/connect?mac='+encodeURIComponent(mac),'接続を要求しました');}
-async function refreshAll(){try{const url=active==='classic'?'/api/ble/classic/status':'/api/ble/status';const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(active==='classic'){$('classicScan').textContent='探索: '+j.scan+' · '+j.devices.length+' 台';$('auto').textContent='Auto reconnect: '+j.auto;renderRows($('classicRows'),j.devices,j.selected,true);}else{$('bleScan').textContent='探索: '+j.state+' · '+j.devices.length+' 台';renderRows($('bleRows'),j.devices,j.selected,false);}const c=await fetch('/api/ble/status',{cache:'no-store'});if(c.ok){const state=await c.json();$('conn').textContent='Connection: '+state.connection;}}catch(e){notice('状態の取得に失敗しました: '+e.message,true);}}
+async function refreshAll(){try{const url=active==='classic'?'/api/ble/classic/status':'/api/ble/status';const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(active==='classic'){$('classicScan').textContent='探索: '+j.scan+' · '+j.devices.length+' 台';renderRows($('classicRows'),j.devices,j.selected,true);}else{$('bleScan').textContent='探索: '+j.state+' · '+j.devices.length+' 台';renderRows($('bleRows'),j.devices,j.selected,false);}const c=active==='classic'?await fetch('/api/ble/status',{cache:'no-store'}):null;if(!c||c.ok){const state=c?await c.json():j;$('conn').textContent='Connection: '+state.connection;$('auto').textContent='Auto reconnect: '+state.auto;}}catch(e){notice('状態の取得に失敗しました: '+e.message,true);}}
 refreshAll();setInterval(()=>{if(!document.hidden&&!busy)refreshAll();},2500);
 </script>
 </body>
 </html>)HTML");
   });
   server.on("/api/ble/status",HTTP_GET,[](AsyncWebServerRequest *req){
-    Device snap[MAX_BLE]; uint8_t n; char st[32]; char con[100]; int sel;
+    Device snap[MAX_BLE]; uint8_t n; char st[32]; char con[100]; char aut[100]; int sel;
     portENTER_CRITICAL(&lock);
     n=device_count; sel=selected; memcpy(snap,devices,n*sizeof(Device));
     strncpy(st,state,sizeof(st)); st[sizeof(st)-1]=0;
     strncpy(con,connection,sizeof(con)); con[sizeof(con)-1]=0;
+    snprintf(aut,sizeof(aut),"%s",auto_status);
     portEXIT_CRITICAL(&lock);
-    String json; json.reserve(160+n*110);
-    json += "{\"state\":\"";json_escape(json,st);json += "\",\"connection\":\"";json_escape(json,con);json += "\",\"selected\":";json+=String(sel);json+=",\"devices\":[";
+    String json; json.reserve(260+n*110);
+    json += "{\"state\":\"";json_escape(json,st);json += "\",\"connection\":\"";json_escape(json,con);json += "\",\"auto\":\"";json_escape(json,aut);json += "\",\"selected\":";json+=String(sel);json+=",\"devices\":[";
     for (uint8_t i=0;i<n;++i) {
       if(i)json+=',';
       json+="{\"index\":";json+=String(i);json+=",\"address\":\"";json_escape(json,snap[i].address);

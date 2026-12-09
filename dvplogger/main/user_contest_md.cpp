@@ -119,16 +119,28 @@ static void load_user_ids() {
   File f = SD.open("/CONTEST.TXT", FILE_READ);
   if (!f) return;
   while (f.available() && user_id_count < USER_MD_ID_MAX) {
-    String line = f.readStringUntil('\n');
-    line.trim();
-    if (!line.startsWith("#USER_ID=")) continue;
-    int comma = line.indexOf(',');
-    if (comma < 10) continue;
-    int id = line.substring(9, comma).toInt();
+    // Most rows now contain all CW/RTTY macros. Only retain the short
+    // #USER_ID row prefix, and consume unrelated rows without a heap String.
+    char line[LEN_CONTEST_NAME + 24];
+    size_t len=0; bool overflow=false;
+    while (f.available()) {
+      int c=f.read();
+      if (c<0) { f.close(); return; }
+      if (c=='\n') break;
+      if (len+1<sizeof(line)) line[len++]=(char)c; else overflow=true;
+    }
+    if (overflow) continue;
+    while (len && isspace((unsigned char)line[len-1])) --len;
+    line[len]='\0';
+    const char *start=line;
+    while (*start && isspace((unsigned char)*start)) ++start;
+    if (strncmp(start,"#USER_ID=",9)) continue;
+    const char *comma=strchr(start+9,',');
+    if (!comma || comma==start+9) continue;
+    int id=atoi(start+9);
     char canonical[LEN_CONTEST_NAME + 1];
     if (id < USER_MD_RUNTIME_ID_FIRST || id > USER_MD_RUNTIME_ID_LAST ||
-        !canonicalize_user_md_contest_name(line.substring(comma + 1).c_str(),
-                                           canonical, sizeof(canonical)))
+        !canonicalize_user_md_contest_name(comma+1,canonical,sizeof(canonical)))
       continue;
     user_ids[user_id_count].id = (uint8_t)id;
     strlcpy(user_ids[user_id_count].name, canonical,

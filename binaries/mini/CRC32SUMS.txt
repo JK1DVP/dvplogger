@@ -2,9 +2,9 @@
 # CRC32 = zlib.crc32 / standard ZIP-Ethernet CRC-32
 # FILE	SIZE	CRC32
 bootloader.bin	25632	DB5852A6
-dvplogger.bin	3939072	D7446F97
+dvplogger.bin	3956336	6774E410
 partition-table.bin	3072	759E550B
-subcpu/app0.bin	915344	0233FC38
+subcpu/app0.bin	917264	D9790997
 subcpu/bootload.bin	25632	FD6F7D1F
 subcpu/partitio.bin	3072	E1D64208
 subcpu/spiffs.bin	1703936	37E08415

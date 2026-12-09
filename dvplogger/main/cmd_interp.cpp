@@ -82,7 +82,7 @@ static const terminal_help_entry terminal_help_entries[] = {
   {"verbose[n]", "toggle verbose output, or set verbose bit mask n"},
   {"oledreport [0|1]", "disable/enable periodic OLED/I2C health report"},
   {"oledpause [0|1]", "pause/resume OLED I2C transfers (0=normal, 1=pause)"},
-  {"mouse [0|1|status|sensitivity N|fast N]", "gesture controls (OFF at boot)"},
+  {"mouse [0|1|status|single 0|single 1|sensitivity N|fast N]", "gesture controls (ON at boot; single controls spot QSY; double toggles radio)"},
   {"usbmouse [0|1|status]", "monitor standalone USB boot mouse on serial console"},
   {"btraw [0|1]", "enable SUB Bluetooth non-keyboard raw reports"},
   {"keydebug [0|1]", "show/hide received external USB/BT keyboard HID events"},
@@ -134,6 +134,7 @@ static const terminal_help_entry terminal_help_entries[] = {
   {"set_rig <name>", "set selected radio by rig definition name"},
   {"show_summary", "show QSO summary"},
   {"show_bandmap", "show bandmap"},
+  {"bandmapstatus", "show bandmap counts, DUPE state and memory"},
   {"show_multi", "show multiplier list"},
   {"contest_id <n>", "select contest definition number n"},
   {"save[name]", "save settings, optionally under name"},
@@ -1496,6 +1497,10 @@ void cmd_interp(char *cmd, Stream *output) {
 	sprintf(dp->lcdbuf,"mux_transport->mux\ncurrent=%d",f_mux_transport);
 	upd_display_info_flash(dp->lcdbuf);
 	break;
+      }
+      if (strcmp("bandmapstatus",cmd)==0) {
+        bandmap_status(out);
+        break;
       }
       if (strcmp("show_bandmap",cmd)==0) {
 	upd_display_bandmap();

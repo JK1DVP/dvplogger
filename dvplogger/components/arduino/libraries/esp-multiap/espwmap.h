@@ -23,6 +23,7 @@
 #define __ESPWMAP_H
  
 #include <vector>
+#include <algorithm>
 #if defined(ESP32)
   #include "WiFi.h"
 #elif defined(ESP8266)
@@ -69,9 +70,9 @@ class ESPWMAPClass : private WiFiScanClass
       }
       ESPWMAPDiagEvent &e = _diag[_diag_head];
       e.phase = tag ? tag : "?";
-      e.free8 = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_8BIT);
-      e.largest8 = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-      e.min8 = (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT);
+      e.free8 = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      e.largest8 = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      e.min8 = (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
       _diag_head = next;
     }
 #else
@@ -86,54 +87,49 @@ class ESPWMAPClass : private WiFiScanClass
     } ap_info_t;
  
     std::vector<ap_info_t>  _aplist;
-    std::vector<ap_info_t>  _apscan;
     std::vector<ap_info_t*> _apnext;
     unsigned long _disconnect;
     bool _connecting;
+    uint32_t _connect_started = 0;
+    String _preferred;
+    String _skip_once;
+
+    void startConnection(const ap_info_t& ap)
+    {
+      _connecting = true;
+      _connect_started = millis();
+      WiFi.begin(ap.ssid.c_str(), ap.pswd.c_str());
+    }
  
     void complete(int scanCount)
     {
       memdiag("complete entry");
-      _apscan.clear();
-      for (size_t i = 0; i < (size_t)scanCount; ++i)
-      {
-        auto scan = _apscan.begin();
-        for (; scan != _apscan.end(); ++scan)
-        {
-          if (scan->ssid.equalsIgnoreCase(SSID(i)))
-          {
-            if (scan->rssi < RSSI(i))
-              scan->rssi = RSSI(i);
+      _apnext.clear();
+      for (auto &ap : _aplist) ap.rssi = INT32_MIN;
+      // Only registered APs matter for automatic connection. Do not duplicate
+      // every visible SSID or allocate a vector proportional to scanCount.
+      for (int i=0;i<scanCount;++i) {
+        const String name=SSID(i);
+        const int32_t rssi=RSSI(i);
+        for (auto &ap : _aplist) {
+          if (ap.ssid.equals(name)) {
+            if (rssi>ap.rssi) ap.rssi=rssi;
             break;
           }
-        }
-        if (scan == _apscan.end())
-        {
-          ap_info_t ap = {SSID(i).c_str(), "", RSSI(i)};
-          _apscan.push_back(ap);
         }
       }
-      memdiag("complete vector");
-      std::sort(_apscan.begin(), _apscan.end(),
-        [](const ap_info_t& a, const ap_info_t& b)
-        {
-          return a.rssi > b.rssi;
-        }
-      );
-      memdiag("complete sorted");
       scanDelete();
       memdiag("complete scanDelete");
-      _apnext.clear();
-      for (auto scan = _apscan.begin(); scan != _apscan.end(); ++scan)
-      {
-        for (auto list = _aplist.begin(); list != _aplist.end(); ++list)
-        {
-          if (list->ssid.equalsIgnoreCase(scan->ssid))
-          {
-            list->rssi = scan->rssi;
-            _apnext.push_back(&*list);
-            break;
-          }
+      for (auto &ap : _aplist)
+        if (ap.rssi!=INT32_MIN && ap.ssid!=_skip_once) _apnext.push_back(&ap);
+      std::sort(_apnext.begin(),_apnext.end(),
+        [](const ap_info_t* a,const ap_info_t* b){return a->rssi>b->rssi;});
+      _skip_once = "";
+      // A saved preference wins over RSSI, but only if it is visible.
+      for (auto it = _apnext.begin(); it != _apnext.end(); ++it) {
+        if ((*it)->ssid == _preferred) {
+          std::rotate(_apnext.begin(), it, it + 1);
+          break;
         }
       }
       memdiag("complete apnext");
@@ -185,14 +181,6 @@ class ESPWMAPClass : private WiFiScanClass
 #endif
     }
  
-    std::vector<String>& ssid(std::vector<String>& names)
-    {
-      names.clear();
-      for (auto ap = _apscan.begin(); ap != _apscan.end(); ++ap)
-        names.push_back(ap->ssid);
-      return names;
-    }
- 
     bool timeouted(void)
     {
       return millis() - _disconnect >= ESPWMAP_CONNECTION_TIMEOUT;
@@ -200,6 +188,7 @@ class ESPWMAPClass : private WiFiScanClass
  
     void clear(void)
     {
+      _apnext.clear();
       _aplist.clear();
     }
  
@@ -210,9 +199,10 @@ class ESPWMAPClass : private WiFiScanClass
  
     void add(const String& ssid, const String& pswd)
     {
+      _apnext.clear(); // vector growth invalidates queued pointers
       for (size_t i = 0; i < _aplist.size(); ++i)
       {
-        if (_aplist[i].ssid.equalsIgnoreCase(ssid))
+        if (_aplist[i].ssid.equals(ssid))
         {
           _aplist[i].pswd = pswd;
           return;
@@ -222,6 +212,36 @@ class ESPWMAPClass : private WiFiScanClass
       _aplist.push_back(ap);
     }
  
+    bool registered(const char *name) const
+    {
+      for (const auto& ap : _aplist) if (ap.ssid == name) return true;
+      return false;
+    }
+
+    void prefer(const char *name) { _preferred = name; }
+    bool isPreferred(const char *name) const { return _preferred == name; }
+
+    void connected() { _connecting = false; _skip_once = ""; _apnext.clear(); }
+
+    bool connecting() const
+    {
+      return _connecting && WiFi.status() != WL_CONNECTED &&
+             (uint32_t)(millis() - _connect_started) < 15000;
+    }
+
+    // Called only after the shared asynchronous scan has finished.
+    bool connectSelected(const char *name)
+    {
+      for (const auto& ap : _aplist) {
+        if (ap.ssid != name) continue;
+        _apnext.clear();
+        _skip_once = name;
+        startConnection(ap);
+        return true;
+      }
+      return false;
+    }
+
     void begin(void)
     {
       memdiag("begin entry");
@@ -230,14 +250,20 @@ class ESPWMAPClass : private WiFiScanClass
       WiFi.mode(WIFI_STA);
       memdiag("after WIFI_STA");
       _connecting = false;
+      _apnext.clear();
+      WiFi.setAutoReconnect(false);
     }
  
     wl_status_t handle(void)
     {
       yield(); // Run System Task
+      // Allow association/DHCP to finish before another scan or WiFi.begin.
+      if (connecting()) return WiFi.status();
+      _connecting = false;
       switch (WiFi.status())
       {
         case WL_CONNECTED:
+          _skip_once = "";
           _apnext.clear();
           _disconnect = millis();
           _connecting = false;
@@ -256,7 +282,7 @@ class ESPWMAPClass : private WiFiScanClass
             complete(scan);
             memdiag("scan done after");
 #if ESPWMAP_DEBUG
-            Serial.printf("WiFi Scan End (%d/%d)\r\n", (int)_apnext.size(), (int)_apscan.size()); 
+            Serial.printf("WiFi Scan End (%d/%d)\r\n", (int)_apnext.size(), scan);
 #endif
             if (size() == 0)
             {
@@ -270,9 +296,8 @@ class ESPWMAPClass : private WiFiScanClass
 #if ESPWMAP_DEBUG
             Serial.printf("WiFi Begin (%s)\r\n", ap->ssid.c_str()); 
 #endif
-            _connecting = true;
             memdiag("connect before");
-            WiFi.begin(ap->ssid.c_str(), ap->pswd.c_str());
+            startConnection(*ap);
             memdiag("connect after");
           }
           else if (scan != WIFI_SCAN_RUNNING)

@@ -22,6 +22,8 @@
 #ifndef FILE_BANDMAP_H
 #define FILE_BANDMAP_H
 //#include "Arduino.h"
+class Print;
+void bandmap_status(Print *out);
 void print_bandmap_mask();
 int compare_bandmap_entry(const void *a, const void *b) ;
 int find_on_freq_bandmap(int bandid, unsigned int freq, int tolerance) ;

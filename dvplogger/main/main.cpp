@@ -1193,6 +1193,8 @@ void loop() {
   time_measure_stop(PROF_CIV);
 
   time_measure_start_name(PROF_WIFI, "wifi");
+  wifi_select_service(so2r.radio_selected()->ptr_curr == 25);
+  contest_pick_service();
   if (wifi_timeout < millis()) {
     wifi_timeout = millis() + 2000;
     check_wifi();

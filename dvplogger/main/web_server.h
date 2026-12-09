@@ -33,12 +33,16 @@ void process_web_filelist_job();
 
 // Contest runtime preset helpers used by keyboard/terminal contest switching.
 bool save_contest_runtime_preset(const char *contest_name);
+bool save_selected_contest_messages();
+void capture_default_contest_messages();
+const char *default_contest_setting_value(const char *value);
 bool apply_contest_runtime_preset(const char *contest_name);
 bool get_contest_runtime_sent_exch(const char *contest_name,
                                    char *out, size_t out_size);
 bool get_contest_runtime_dupe_mask(const char *contest_name, int *mask);
 // Refresh CONTEST.TXT once before a MAKEDUPE pass.  Per-QSO lookups use RAM.
 void reload_contest_runtime_presets();
+void finish_contest_runtime_presets();
 // True while the /op precheck owns or awaits the exact-query slot.
 bool web_op_precheck_busy();
 #endif

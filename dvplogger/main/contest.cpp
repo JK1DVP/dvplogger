@@ -521,6 +521,13 @@ static bool resolve_contest_name(const char *input, char *name,
   if (!input || !*input || !name || name_size == 0 || !id) return false;
   const size_t input_len = strlen(input);
   for (int i = 0; i < N_CONTEST && contest_defs[i].id != -1; ++i) {
+    if (strcasecmp(contest_defs[i].name, input) == 0) {
+      strlcpy(name, contest_defs[i].name, name_size);
+      *id = contest_defs[i].id;
+      return true;
+    }
+  }
+  for (int i = 0; i < N_CONTEST && contest_defs[i].id != -1; ++i) {
     if (strncasecmp(contest_defs[i].name, input, input_len) == 0) {
       strlcpy(name, contest_defs[i].name, name_size);
       *id = contest_defs[i].id;
@@ -535,6 +542,9 @@ static bool resolve_contest_name(const char *input, char *name,
     snprintf(candidate, sizeof(candidate), "User%s", input);
   if (!canonicalize_user_md_contest_name(candidate, name, name_size))
     return false;
+  char filename[24];
+  snprintf(filename,sizeof(filename),"/%s.MD",name+4);
+  if (!SD.exists(filename)) return false;
   *id = USER_MD_CONTEST_ID;
   return true;
 }
@@ -546,12 +556,24 @@ static bool select_resolved_contest(const char *name, int id) {
   return strcasecmp(plogw->contest_name + 2, name) == 0;
 }
 
+bool select_contest_single(const char *input) {
+  if (user_md_contest_loading()) return false;
+  char name[LEN_CONTEST_NAME+1];
+  int id=-1;
+  if (!resolve_contest_name(input && *input ? input : "NOMULTI", name,sizeof(name),&id)) return false;
+  if (!select_resolved_contest(name,id)) return false;
+  contest_commit_single_mode();
+  return true;
+}
+
 bool select_contest_pair(const char *main_input, const char *sub_input) {
+  if (user_md_contest_loading()) return false;
   char main_name[sizeof(plogw->contest_name) - 2];
   char sub_name[sizeof(plogw->contest_name) - 2];
   int main_id = -1, sub_id = -1;
   if (!resolve_contest_name(main_input, main_name, sizeof(main_name), &main_id) ||
-      !resolve_contest_name(sub_input, sub_name, sizeof(sub_name), &sub_id))
+      !resolve_contest_name(sub_input, sub_name, sizeof(sub_name), &sub_id) ||
+      !strcasecmp(main_name,sub_name))
     return false;
 
   contest_entry_set_pair(main_name, sub_name);
@@ -622,20 +644,17 @@ void search_contest_id_from_name()
 }
 
 
+const char *confirmed_contest_name() {
+  return active_contest_valid && active_contest.id != 0 && active_contest.name[0]
+      ? active_contest.name : NULL;
+}
+
 void set_contest_id() {
   char target_name[sizeof(plogw->contest_name) - 2];
   contest_name_for_id(plogw->contest_id, target_name, sizeof(target_name));
 
-  // Preserve any Alt-C/runtime edits before leaving the active contest.
-  // CONTEST.TXT remains the persistent source for F1/F2/F3/F5/Sent EXCH.
-  if (active_contest_valid && target_name[0] &&
-      (active_contest.id != plogw->contest_id ||
-       strcasecmp(active_contest.name, target_name) != 0)) {
-    if (!save_contest_runtime_preset(active_contest.name) && plogw->ostream) {
-      plogw->ostream->printf("Contest preset save failed: %s\n",
-                             active_contest.name);
-    }
-  }
+  // Message edits are committed explicitly, not on contest transitions.
+  // This also avoids overwriting the SUB preset during dual-User preload.
 
   if (plogw->contest_id == USER_MD_CONTEST_ID &&
       is_user_md_contest_name(plogw->contest_name + 2)) {
