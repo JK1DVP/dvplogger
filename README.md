@@ -5,11 +5,11 @@ field companion for ham radio operator
 Release にマニュアル、ログ変換プログラム、内蔵Bluetooth モデム用プログラム(Arduino)を置いています。
 また、source からのビルド方法を下記に記します。
 
-## v0.1.6 — キーボード操作・Bluetooth再接続・Wi-Fi接続管理の改善
+## v0.1.7 — コンテスト運用時の安定性と連番再送操作の改善
 
-- [変更点・新機能の使い方（日本語）](dvplogger/doc/ChangeLog_261209.md)
-- [Changelog (English)](dvplogger/doc/ChangeLog_261209_en.md)
-- [Release / binaries](https://github.com/JK1DVP/dvplogger/releases/tag/v0.1.6)
+- [変更点・新機能の使い方（日本語）](dvplogger/doc/ChangeLog_261212.md)
+- [Changelog (English)](dvplogger/doc/ChangeLog_261212_en.md)
+- [Release / binaries](https://github.com/JK1DVP/dvplogger/releases/tag/v0.1.7)
 
 Mini (HW1) / Wide (HW3) の機種に合ったバイナリを使用し、MAIN・SUBCPUを同じリリースに更新してください。Bluetooth HIDとマウス操作は実験的機能です。
 
