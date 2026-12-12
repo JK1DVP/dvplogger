@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the two complete v0.1.6 builds without including stale extra files."""
+"""Package the two complete v0.1.7 builds without including stale extra files."""
 from pathlib import Path
 import zipfile
 import struct
@@ -7,7 +7,7 @@ import zlib
 import re
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.1.6'
+VERSION = '0.1.7'
 FILES = ('dvplogger.bin', 'bootloader.bin', 'partition-table.bin',
          'subcpu/app0.bin', 'subcpu/bootload.bin', 'subcpu/partitio.bin',
          'subcpu/spiffs.bin', 'CRC32SUMS.txt')

@@ -417,6 +417,7 @@ static void note_contest_selection(int id, const char *name) {
     return;
   }
   if (same_contest(active_contest, next)) return;
+  clear_last_qso_recall();
 
   // Capture the previous selection BEFORE changing the active contest.
   // Also log changes caused by non-keyboard paths (web, serial, etc.).
@@ -878,13 +879,15 @@ void contest_stats_record_rebuild(uint8_t contest_id, unsigned char bandmode,
 void contest_stats_finish_rebuild(bool valid) {
   if (!valid) {
     memset(contest_stats, 0, sizeof(contest_stats));
-    init_score();
+    // A SUBCPU DUPE acknowledgement failure invalidates score/multipliers,
+    // not the serial counters already reconstructed from the local QSO log.
+    init_score(false);
     clear_multi_worked();
     return;
   }
   for (int i = 0; i < 2; ++i)
     if (contest_stats[i].valid) contest_stats[i].rebuilt = true;
-  contest_stats_restore_current();
+  contest_stats_restore_current(false);
   bandmap_arrl10m_refresh_multi(-1);
   // Compact post-rebuild baseline, useful for comparing with JA9MULTI LIVE.
   if (strcmp(plogw->contest_name + 2, "JA9HFInt") == 0) {
@@ -921,13 +924,13 @@ void contest_stats_capture_rebuilt_current() {
   if (slot >= 0) contest_stats[slot].rebuilt = true;
 }
 
-bool contest_stats_restore_current() {
+bool contest_stats_restore_current(bool reset_serials) {
   if (!active_contest_valid) return false;
   int slot = contest_stats_find(current_contest_dupe_id_impl());
   if (slot < 0) {
     // A contest not rebuilt yet starts with clean statistics. MAKEDUPE will
     // populate and capture it; the other slot remains intact.
-    init_score();
+    init_score(reset_serials);
     memset(multi_list.multi_worked_bits, 0, sizeof(multi_list.multi_worked_bits));
     return false;
   }
@@ -992,13 +995,10 @@ bool alternate_contest() {
   previous_contest_valid = true;
   if (explicit_contest_pair)
     contest_entry_set_pair(active_contest.name, previous_contest.name);
-  const bool target_stats_rebuilt = contest_stats_restore_current();
-  if (!target_stats_rebuilt) {
-    // A slot may already contain QSOs accumulated while this contest was the
-    // secondary contest.  Those are only partial statistics; always rebuild
-    // from QSO.TXT the first time the contest becomes active.
-    request_makedupe_rebuild();
-  }
+  contest_stats_restore_current();
+  // Cached score snapshots do not contain the active contest's serials.
+  // Rebuild even when the target's DUPE/score snapshot was already valid.
+  request_makedupe_rebuild();
   save_contest_history();
 
   plogw->ostream->printf("Contest alternate: %s\n", active_contest.name);

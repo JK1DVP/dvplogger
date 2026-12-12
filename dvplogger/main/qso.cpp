@@ -24,6 +24,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Arduino.h"
+#include <limits.h>
 #include "decl.h"
 #include "variables.h"
 #include "dupechk.h"
@@ -58,6 +59,65 @@
 
 
 File qsologf;
+
+// Last successfully appended local QSO, independently for each radio.
+// No heap allocation, SD lookup, or change to serial counters on retransmit.
+struct LastQsoRecall {
+  char call[LEN_CALL_STACK_WINDOW + 1];
+  char exch[LEN_EXCH + 1];
+  int band;
+  int mode;
+  bool off_contest;
+};
+static LastQsoRecall last_qso_recall[N_RADIO] = {};
+
+void clear_last_qso_recall() {
+  memset(last_qso_recall, 0, sizeof(last_qso_recall));
+}
+
+static LastQsoRecall *recall_slot(struct radio *radio) {
+  for (int i = 0; i < N_RADIO; ++i)
+    if (radio == &radio_list[i]) return &last_qso_recall[i];
+  return nullptr;
+}
+
+static LastQsoRecall *message_recall_slot(struct radio *radio) {
+  LastQsoRecall *last = recall_slot(radio);
+  if (!last || radio->callsign[2] || radio->recv_exch[2] ||
+      radio->qsodata_loaded || !last->call[0] ||
+      last->band != radio->bandid || last->mode != radio->modetype ||
+      last->off_contest != (plogw->f_off_contest != 0)) return nullptr;
+  return last;
+}
+
+char *message_callsign(struct radio *radio) {
+  LastQsoRecall *last = message_recall_slot(radio);
+  return last ? last->call : radio->callsign + 2;
+}
+
+void expand_message_sent_exch(char *out, size_t out_size, struct radio *radio) {
+  LastQsoRecall *last = message_recall_slot(radio);
+  if (last) strlcpy(out, last->exch, out_size);
+  else expand_sent_exch(out, out_size, radio);
+}
+
+static void remember_logged_qso(struct radio *radio, const union qso_union_tag &record) {
+  LastQsoRecall *last = recall_slot(radio);
+  if (!last) return;
+  if (radio->qsodata_loaded) {
+    memset(last, 0, sizeof(*last));
+    return;
+  }
+  strlcpy(last->call, radio->callsign + 2, sizeof(last->call));
+  // QSO.TXT is space padded, not NUL terminated. Copy only the exchange field.
+  memcpy(last->exch, record.entry.sentexch, LEN_EXCH);
+  size_t n = LEN_EXCH;
+  while (n && last->exch[n-1] == ' ') --n;
+  last->exch[n] = '\0';
+  last->band = radio->bandid;
+  last->mode = radio->modetype;
+  last->off_contest = plogw->f_off_contest != 0;
+}
 
 // QSOID allocator: persistent monotonic sequence per TX number.
 // NVS stores a reserved high-water mark, not merely the last used value.
@@ -688,6 +748,57 @@ void process_makedupe_multiplier_maincpu(const char *recv_exch, unsigned char ba
   }
 }
 
+// Match a single serial macro with literal prefix/suffix against the logged
+// exchange. Do not interpret a fixed exchange (e.g. a JCC or zone) as a serial.
+// Complex templates with other macros are deliberately left to the count fallback.
+static int logged_serial_value(const char *pattern, const char *sent) {
+  const char *macro = strchr(pattern, '$');
+  if (!macro || (macro[1] != 'S' && macro[1] != 'Q') || strchr(macro + 2, '$'))
+    return 0;
+  const size_t prefix = macro - pattern;
+  const size_t suffix = strlen(macro + 2);
+  const size_t n = strlen(sent);
+  if (n <= prefix + suffix || strncmp(pattern, sent, prefix) != 0 ||
+      strcmp(macro + 2, sent + n - suffix) != 0) return 0;
+  int value = 0;
+  for (size_t i = prefix; i < n - suffix; ++i) {
+    const unsigned char c = sent[i];
+    if (c < '0' || c > '9') return 0;
+    const int digit = c - '0';
+    if (value > (INT_MAX - 2 - digit) / 10) return 0;
+    value = value * 10 + digit;
+  }
+  return value;
+}
+
+static void restore_contest_serial(const union qso_union_tag *record, int bandid) {
+  // Copy fixed fields before parsing; the file format remains unchanged.
+  char sent[sizeof(record->entry.sentexch) + 1];
+  qso_repair_fixed_to_cstr(sent, sizeof(sent), record->entry.sentexch,
+                           sizeof(record->entry.sentexch));
+  char raw[LEN_SENT_EXCH_WINDOW + 1];
+  strlcpy(raw, plogw->sent_exch + 2, sizeof(raw));
+  char pattern[LEN_SENT_EXCH_WINDOW + 1] = {};
+  copy_token(pattern, raw, (bandid >= 11 && bandid <= 13) ? 1 : 0, "/,;");
+  const int logged = logged_serial_value(pattern, sent);
+  // Edited entries may coexist with their original record. They still supply
+  // a transmitted high-water mark, but must not consume another serial.
+  // If the old exchange cannot be parsed, count it conservatively instead.
+  const bool edited = strncmp(record->entry.remarks, "*E ", 3) == 0;
+  if (!edited || logged == 0) ++plogw->serial_rebuild_count;
+  const int fallback = plogw->serial_rebuild_count + 1;
+  if (plogw->serial_next < fallback) plogw->serial_next = fallback;
+  if (strstr(pattern, "$S") && plogw->serial_next <= logged)
+    plogw->serial_next = logged + 1;
+  if (bandid < 1 || bandid > N_BAND) return;
+  const int idx = bandid - 1;
+  if (!edited || logged == 0) ++plogw->serial_rebuild_band_count[idx];
+  const int band_fallback = plogw->serial_rebuild_band_count[idx];
+  if (plogw->seqnr_band[idx] < band_fallback) plogw->seqnr_band[idx] = band_fallback;
+  if (strstr(pattern, "$Q") && plogw->seqnr_band[idx] < logged)
+    plogw->seqnr_band[idx] = logged;
+}
+
 void makedupe_qso_entry(const union qso_union_tag *record) {
   // update dupe list from current qso
   // char *call, byte bandid, byte mask)
@@ -696,6 +807,15 @@ void makedupe_qso_entry(const union qso_union_tag *record) {
   //plogw->ostream->println("makedupe_qso_entry()");
 
   if (record->entry.type[0] != 'Q') return;
+
+  // Internal log numbering is independent of the transmitted contest serial.
+  char seqbuf[sizeof(record->entry.seqnr) + 1];
+  qso_repair_fixed_to_cstr(seqbuf, sizeof(seqbuf), record->entry.seqnr,
+                           sizeof(record->entry.seqnr));
+  if (isdigit((unsigned char)seqbuf[0])) {
+    const int number = atoi(seqbuf);
+    if (number >= plogw->seqnr && number <= 9999) plogw->seqnr = number + 1;
+  }
 
   // check if we makedupe this entry or not
   // if Remarks contains C:- entry, not do makedupe
@@ -764,8 +884,13 @@ void makedupe_qso_entry(const union qso_union_tag *record) {
   makedupe_diag_selected++;
   makedupe_diag_hash_selected(record, (unsigned char)bandmode);
 
-  // update seqnr for the band
-  if (record_contest_id == active_dupe_id) plogw->seqnr_band[bandid-1]++;
+  // Serial numbers count logged QSOs independently of DUPE acceptance.
+  // Keep the active-contest filter and never index outside the band array.
+  if (record_contest_id == active_dupe_id) {
+    restore_contest_serial(record, bandid);
+  } else {
+    makedupe_diag_contest_mismatch++;
+  }
   
   //  bandmode = bandid * 4 + modetype;
   //plogw->ostream->print("makedupe3");
@@ -801,13 +926,6 @@ void makedupe_qso_entry(const union qso_union_tag *record) {
       plogw->ostream->println(" already in dupechk");
     }
   }
-
-  // The maximum serial number is independent of duplicate elimination.
-  if (isdigit(*record->entry.seqnr)) {
-    int seqnr = atoi(record->entry.seqnr);
-    if (seqnr <= 3000 && plogw->seqnr < seqnr) plogw->seqnr = seqnr + 1;
-  }
-
 
   // For MAIN-side dupe checking, account the multiplier immediately.
   // In SUBCPU bulk mode this is performed only after a dupebulka response.
@@ -1120,7 +1238,9 @@ void set_qsodata_from_qso_entry() {
   //  strcpy(plogw->my_callsign + 2,qso.entry.mycall); // do not load my_callsign
   strcpy(radio->sent_rst + 2, qso.entry.sentrst);
   radio->sent_rst[1] = strlen(radio->sent_rst + 2);
-  // strcpy(plogw->sent_exch + 2,qso.entry.sentexch); // do not load sent_exch
+  // Keep the transmitted exchange per radio, without changing the live preset.
+  qso_repair_fixed_to_cstr(radio->sent_exch_loaded, sizeof(radio->sent_exch_loaded),
+                           qso.entry.sentexch, sizeof(qso.entry.sentexch));
   set_callsign_and_request_dupe(radio, qso.entry.hiscall, true);
   strcpy(radio->recv_rst + 2, qso.entry.rcvrst);
   radio->recv_rst[1] = strlen(radio->recv_rst + 2);
@@ -2139,7 +2259,7 @@ static bool start_incremental_makedupe_rebuild()
 
   contest_stats_begin_rebuild();
   init_score();
-  plogw->seqnr = 0;
+  plogw->seqnr = 1;
   clear_multi_worked();
   makedupe_main_overflow_count = 0;
 
@@ -2522,12 +2642,23 @@ void process_qso_file_operation() {
     }
 
     case QSO_FILE_OP_SWITCH_PREPARE_REBUILD:
+      clear_last_qso_recall();
       contest_stats_begin_rebuild();
-      init_dupechk_maincpu();
-      reset_dupechk_subcpu();
+      if (dupechk_setting_wants_subcpu() && subcpu_online) {
+        init_dupechk_maincpu();
+        if (!reset_dupechk_subcpu()) {
+          console->println("SUBCPU DUPE reset failed; fallback to MAIN");
+          subcpu_online = false;
+          callhist_at = 0;
+          plogw->enable_callhist = 0;
+          init_dupechk(f_spiram ? dupechk_max : 200, 0);
+        }
+      } else {
+        init_dupechk(f_spiram ? dupechk_max : 200, 0);
+      }
       init_score();
       clear_multi_worked();
-      plogw->seqnr = 0;
+      plogw->seqnr = 1;
       memset(plogw->seqnr_band, 0, sizeof(plogw->seqnr_band));
       if (dupechk->dupechk_at == 1) {
         begin_makedupe_subcpu(plogw->mask);
@@ -2929,6 +3060,7 @@ void process_qso_file_operation() {
 }
 
 void create_new_qso_log() {
+  clear_last_qso_recall();
   if (!plogw->f_console_emu) plogw->ostream->println("Creating new QSO logfile");
 
   // create backup of current QSO log
@@ -2958,8 +3090,18 @@ void create_new_qso_log() {
 
   // reset  dupe check
   //  init_dupechk(NMAXQSO,0);
-  init_dupechk_maincpu();
-  reset_dupechk_subcpu();
+  if (dupechk_setting_wants_subcpu() && subcpu_online) {
+    init_dupechk_maincpu();
+    if (!reset_dupechk_subcpu()) {
+      console->println("SUBCPU DUPE reset failed; fallback to MAIN");
+      subcpu_online = false;
+      callhist_at = 0;
+      plogw->enable_callhist = 0;
+      init_dupechk(f_spiram ? dupechk_max : 200, 0);
+    }
+  } else {
+    init_dupechk(f_spiram ? dupechk_max : 200, 0);
+  }
   init_score();
   //
 
@@ -3584,6 +3726,8 @@ void print_qso_logfile() {
   int len = sizeof(qso.all);
   int ret;
   ret = (int)qso_log_append_record(&qso, QSO_LOG_APPEND_NORMAL);
+  if (ret == len) remember_logged_qso(so2r.radio_qso_process(), qso);
+  else clear_last_qso_recall();
   if (verbose&4) 	{
     if (!plogw->f_console_emu) plogw->ostream->println("print_qso_logfile():3");
   }
@@ -3845,9 +3989,13 @@ void print_qso_log() {
   make_zlogqsodata(buf);
 }
 
-void expand_sent_exch(char *out, size_t out_size)
+void expand_sent_exch(char *out, size_t out_size, struct radio *radio)
 {
-    struct radio *radio = so2r.radio_qso_process();
+    if (!radio) radio = so2r.radio_qso_process();
+    if (radio->qsodata_loaded) {
+      strlcpy(out, radio->sent_exch_loaded, out_size);
+      return;
+    }
     char tmpbuf[40];
 
     if ((radio->bandid >= 11) && (radio->bandid <= 13)) {
@@ -3855,7 +4003,7 @@ void expand_sent_exch(char *out, size_t out_size)
     } else {
         copy_token(tmpbuf, plogw->sent_exch + 2, 0, "/,;");
     }
-    expand_macro_string(out,out_size,tmpbuf);
+    expand_macro_string(out,out_size,tmpbuf, false, radio);
 }
 
 // Copy a callsign into the historical 13-byte fixed-width QSO field.
@@ -3899,6 +4047,12 @@ static bool find_maidenhead_locator(const char *text, char *out, size_t out_size
   return false;
 }
 
+// Format the legacy four-digit internal QSO number, not the contest serial.
+static void format_qso_record_seqnr(char (&dst)[5], int n) {
+  const unsigned value = n < 0 ? 0u : n > 9999 ? 9999u : static_cast<unsigned>(n);
+  snprintf(dst, sizeof(dst), "%u", value);
+}
+
 // create a single QSO log file entry (fixed length string)
 void make_qsolog_entry() {
   struct radio *radio;
@@ -3938,7 +4092,7 @@ void make_qsolog_entry() {
     sprintf(stmp, "%-11lld", radio->freq_loaded*((long long)FREQ_UNIT));
     strncpy(qso.entry.freq,stmp,11);
     strcpy(qso.entry.tm, radio->tm_loaded);
-    sprintf(qso.entry.seqnr, "%-d", radio->seqnr_loaded);
+    format_qso_record_seqnr(qso.entry.seqnr, radio->seqnr_loaded);
     sprintf(qso.entry.band, "%-d", freq2bandid(radio->freq_loaded));
     strcpy(qso.entry.opmode, radio->opmode_loaded);
     strcpy(qso.entry.mode, modetype_str[modetype_string(radio->opmode_loaded)]);
@@ -3951,7 +4105,8 @@ void make_qsolog_entry() {
     sprintf(stmp, "%-11lld", qso_freq_hz);
     strncpy(qso.entry.freq,stmp,11);
     strcpy(qso.entry.tm, plogw->tm);
-    sprintf(qso.entry.seqnr, "%-d", plogw->seqnr);
+    // Retain the historical four-digit field without overwriting the time field.
+    format_qso_record_seqnr(qso.entry.seqnr, plogw->seqnr);
     sprintf(qso.entry.band, "%-d",
             freq2bandid((unsigned long)(qso_freq_hz / FREQ_UNIT)));
     const char *qso_opmode = radio->opmode;
@@ -4154,7 +4309,8 @@ void make_zlogqsodata(char *buf)
   strcat(buf,radio->recv_exch+2);strcat(buf,"~"); // 5 recv exch 
   strcat(buf,radio->sent_rst+2);strcat(buf,"~");  // 6 sent rst
   strcat(buf,radio->recv_rst+2);strcat(buf,"~"); // 7 recv rst
-  sprintf(buf1,"%d",plogw->seqnr);strcat(buf,buf1);strcat(buf,"~"); // 8 serial
+  sprintf(buf1,"%d",radio->qsodata_loaded ? radio->seqnr_loaded : plogw->seqnr);
+  strcat(buf,buf1);strcat(buf,"~"); // 8 internal log sequence
   sprintf(buf1,"%d",opmode2zLogmode(radio->opmode));strcat(buf,buf1);strcat(buf,"~"); // 9 mode
   sprintf(buf1,"%d",zserver_bandid_freqcodes_map[radio->bandid]);strcat(buf,buf1);strcat(buf,"~"); // 10 band 
   char *s;int tmp,pwr,txnum;

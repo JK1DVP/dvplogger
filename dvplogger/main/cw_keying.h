@@ -69,7 +69,7 @@ void set_rttymemory_string(struct radio *radio, int num, char *s);
 void set_rttymemory_string_buf(char *s) ;
 char *power_code(int bandid);
 // char *expand_macro_string(char *p,char *s) ; // expand macro string s to p older
-char *expand_macro_string(char *p,size_t p_size, const char *s) ; // expand macro string s to p
+char *expand_macro_string(char *p,size_t p_size, const char *s, bool message_recall = false, struct radio *radio = nullptr) ; // expand macro string s to p
 void append_cwbuf_string(const char *s) ;
 void append_rtty_test1(char ch, int n);
 void append_rtty_test_text(const char *s);

@@ -123,7 +123,11 @@ bool append_secondary_contest_qso(const char *recv_exch, const char *contest_nam
 // operation options in read_qso_log  or'ed
 #define READQSO_MAKEDUPE 1
 #define READQSO_PRINT 2
-void expand_sent_exch(char *out, size_t out_size);
+void expand_sent_exch(char *out, size_t out_size, struct radio *radio = nullptr);
+// Message-only recall; never use these helpers to construct a log record.
+char *message_callsign(struct radio *radio);
+void expand_message_sent_exch(char *out, size_t out_size, struct radio *radio);
+void clear_last_qso_recall();
 //char *expand_sent_exch();
 void make_qsolog_entry() ;
 void make_zlogqsodata(char *buf);

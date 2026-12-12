@@ -308,6 +308,7 @@ struct radio {
 
   char tm_loaded[20]; // time of the QSO loaded from SD
   int seqnr_loaded; // sequential number of the QSO loaded from SD
+  char sent_exch_loaded[LEN_EXCH + 1]; // original transmitted exchange when editing
   char opmode_loaded[8];
   unsigned int freq_loaded;
 
@@ -625,7 +626,10 @@ struct logwindow {
   int contest_id; // contest id number
   int multi_type; // multiplier type 1 JARL contest with power code  0 other  3 JARL contest power code but not check multi(ACAG) 2 UEC 4 multi check ignoring the last character (for JA8 contest)
   int seqnr; // sequential number of the QSO
-  int seqnr_band[N_BAND]; // number of QSOs for the band 
+  int serial_next; // next contest-wide transmitted serial ($S), independent of log seqnr
+  int seqnr_band[N_BAND]; // last allocated per-band serial ($Q)
+  int serial_rebuild_count; // fallback for records without a recoverable serial
+  int serial_rebuild_band_count[N_BAND];
   int txnum;
   int qsoid; // qsoid of the current qso for zLog
 

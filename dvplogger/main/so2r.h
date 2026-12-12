@@ -168,8 +168,8 @@ public:
     char exp_buf[100];
     char exp_buf1[100];
     char *s1, *s;
-    expand_macro_string(exp_buf,sizeof(exp_buf),exp_src);
-    s1=expand_macro_string(exp_buf1,sizeof(exp_buf),exp_buf);  // expand macro twice
+    expand_macro_string(exp_buf,sizeof(exp_buf),exp_src, true);
+    s1=expand_macro_string(exp_buf1,sizeof(exp_buf),exp_buf, true);  // expand macro twice
     s=s1;
     int flag=0;
     while (*s) {

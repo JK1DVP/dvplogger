@@ -21,6 +21,8 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/task.h"
+#include <atomic>
 #include "mux_transport.h"
 #include "BluetoothSerial.h"
 #include "esp_gap_bt_api.h"
@@ -57,7 +59,8 @@ static bool connected_close_requested = false;
 static bool classic_auto_enabled = true;
 static bool classic_auto_suspended = false; // manual Disconnect pauses until next enable/connect/reboot
 static uint32_t classic_auto_next_ms = 0;
-static uint32_t classic_auto_retry_ms = 3000;
+static uint32_t hid_open_started_ms = 0;
+static uint32_t classic_auto_retry_ms = 500;
 static bool classic_auto_report_pending = false;
 static bool classic_auto_save_pending = false;
 static bool classic_auto_save_value = false;
@@ -67,11 +70,19 @@ static void classic_auto_schedule(uint32_t delay_ms) {
   classic_auto_next_ms = millis() + delay_ms;
 }
 static void auto_retry_failed() {
-  // First retry after a failed open: 5 s, then 10, 30, 60 s.
-  if (classic_auto_retry_ms < 5000) classic_auto_retry_ms = 5000;
-  else if (classic_auto_retry_ms < 10000) classic_auto_retry_ms = 10000;
-  else if (classic_auto_retry_ms < 30000) classic_auto_retry_ms = 30000;
-  else classic_auto_retry_ms = 60000;
+  // Fast first reconnect, then progressively back off.
+  // Avoid repeated blocking HID open attempts.
+  if (classic_auto_retry_ms < 1000)
+    classic_auto_retry_ms = 1000;
+  else if (classic_auto_retry_ms < 5000)
+    classic_auto_retry_ms = 5000;
+  else if (classic_auto_retry_ms < 15000)
+    classic_auto_retry_ms = 15000;
+  else if (classic_auto_retry_ms < 30000)
+    classic_auto_retry_ms = 30000;
+  else
+    classic_auto_retry_ms = 60000;
+
   classic_auto_schedule(classic_auto_retry_ms);
 }
 
@@ -141,11 +152,25 @@ static bool scan_active = false;
 static bool connect_deferred = false;
 static bool connected = false;
 static bool connecting = false;
+// Only the SUB loop starts/consumes an open. The worker publishes its result
+// atomically; callbacks may clear connecting before esp_hidh_dev_open returns.
+// Keep target_addr/transport/type stable until the result is consumed.
+enum HidOpenState { HID_OPEN_IDLE, HID_OPEN_RUNNING, HID_OPEN_OK, HID_OPEN_FAILED };
+static std::atomic<int> hid_open_state{HID_OPEN_IDLE};
+static bool hid_open_busy() {
+  return hid_open_state.load() != HID_OPEN_IDLE;
+}
+
 static bool hidh_ready = false;
 static uint8_t target_addr[6] = {};
 static uint8_t target_type = 0;
 static esp_hid_transport_t target_transport = ESP_HID_TRANSPORT_BLE;
 static esp_hidh_dev_t *active_dev = nullptr;
+static void hid_open_worker(void *) {
+  esp_hidh_dev_t *dev = esp_hidh_dev_open(target_addr, target_transport, target_type);
+  hid_open_state.store(dev ? HID_OPEN_OK : HID_OPEN_FAILED);
+  vTaskDelete(nullptr);
+}
 static char status_message[105] = {};
 static volatile bool status_pending = false;
 static unsigned input_reports = 0;
@@ -298,11 +323,15 @@ static bool parse_mac(const char *text, uint8_t addr[6]) {
 static void hidh_cb(void *, esp_event_base_t, int32_t event_id, void *event_data) {
   esp_hidh_event_data_t *e = (esp_hidh_event_data_t *)event_data;
   if (event_id == ESP_HIDH_OPEN_EVENT) {
+    char timing[112];
+    snprintf(timing, sizeof(timing), "HID OPEN event status=0x%X elapsed=%lu ms",
+             (unsigned)e->open.status, (unsigned long)(millis() - hid_open_started_ms));
+    diag_enqueue(timing);
     if (e->open.status == ESP_OK) {
       active_dev = e->open.dev;
       connected = true;
       connecting = false;
-      classic_auto_retry_ms = 3000;
+      classic_auto_retry_ms = 500;
       if (target_transport == ESP_HID_TRANSPORT_BT) {
         classic_store_pending = true;
       } else {
@@ -390,8 +419,8 @@ static void hidh_cb(void *, esp_event_base_t, int32_t event_id, void *event_data
     }
     connected = false;
     connecting = false;
-    classic_auto_retry_ms = 3000;
-    classic_auto_schedule(3000);
+    classic_auto_retry_ms = 500;
+    classic_auto_schedule(500);
     connected_close_requested = false;
     active_dev = nullptr;
     // ESP-IDF 4.4 explicitly requires freeing on CLOSE.
@@ -496,7 +525,7 @@ void ble_hid_probe_init()
     p.end();
   }
   classic_saved_ready = true;
-  classic_auto_schedule(20000); // allow initial SPP/MUX setup to settle
+  classic_auto_schedule(2000); // short initial SPP/MUX settling interval
   classic_auto_report_pending = true;
   bt_fnlock_report_pending = true;
   diagnostics = xQueueCreate(24, sizeof(BleDiagEvent));
@@ -529,7 +558,7 @@ void ble_hid_probe_init()
 
 bool ble_hid_probe_rescan()
 {
-  if (!callback_registered || !scan_configured || connecting || connected ||
+  if (!callback_registered || !scan_configured || hid_open_busy() || connecting || connected ||
       classic_scanning || classic_scan_requested || scan_active) return false;
   scan_active = true;
   if (esp_ble_gap_start_scanning(10) == ESP_OK) {
@@ -542,7 +571,7 @@ bool ble_hid_probe_rescan()
 
 bool ble_hid_probe_connect(const char *mac, int addr_type)
 {
-  if (!hidh_ready || connecting || connected || classic_scanning || classic_scan_requested || !mac || addr_type<0 || addr_type>3) return false;
+  if (!hidh_ready || hid_open_busy() || connecting || connected || classic_scanning || classic_scan_requested || !mac || addr_type<0 || addr_type>3) return false;
   if (!parse_mac(mac,target_addr)) return false;
   classic_auto_suspended = false;
   classic_auto_report_pending = true;
@@ -556,13 +585,15 @@ bool ble_hid_probe_connect(const char *mac, int addr_type)
   return true;
 }
 bool ble_hid_probe_classic_scan() {
-  if (!hidh_ready || classic_scanning || connecting || connected || scan_active) return false;
+  if (!hidh_ready || hid_open_busy() || classic_scanning || connecting || connected || scan_active) return false;
   classic_scan_requested = true;
   classic_auto_schedule(90000);
   return true;
 }
 bool ble_hid_probe_classic_forget(const char *mac) {
-  if (!mac || !parse_mac(mac, target_addr) || connected || connecting) return false;
+  if (!mac || hid_open_busy() || connected || connecting) return false;
+  uint8_t addr[6];
+  if (!parse_mac(mac, addr)) return false;
   snprintf(classic_forget_mac, sizeof(classic_forget_mac), "%s", mac);
   classic_forget_requested = true;
   return true;
@@ -570,7 +601,7 @@ bool ble_hid_probe_classic_forget(const char *mac) {
 bool ble_hid_probe_connect_classic(const char *mac)
 {
 #if CONFIG_BT_HID_HOST_ENABLED
-  if (!hidh_ready || connecting || connected || classic_scanning || classic_scan_requested || !mac) return false;
+  if (!hidh_ready || hid_open_busy() || connecting || connected || classic_scanning || classic_scan_requested || !mac) return false;
   if (!parse_mac(mac, target_addr)) return false;
   // Discard stale reports from a previous connection before opening a new one.
   if (key_reports) xQueueReset(key_reports);
@@ -597,7 +628,7 @@ bool ble_hid_probe_disconnect()
   // Explicit user disconnect must not cause an immediate automatic reconnect.
   classic_auto_suspended = true;
   classic_auto_report_pending = true;
-  if (connecting) {
+  if (connecting || hid_open_busy()) {
     // Cancel a deferred open, or close it from the loop if it succeeds later.
     if (connect_deferred) {
       connect_deferred = false;
@@ -730,8 +761,8 @@ void ble_hid_probe_loop()
     classic_auto_pending_request = false;
     classic_auto_enabled = classic_auto_pending_value;
     classic_auto_suspended = false;
-    classic_auto_retry_ms = 3000;
-    classic_auto_schedule(3000);
+    classic_auto_retry_ms = 500;
+    classic_auto_schedule(0);
     classic_auto_save_value = classic_auto_enabled;
     classic_auto_save_pending = true;
     classic_auto_report_pending = true;
@@ -792,7 +823,7 @@ void ble_hid_probe_loop()
     saved_is_ble = true;
     classic_auto_report_pending = true;
   }
-  if (connected_close_requested && connected && active_dev) {
+  if (!hid_open_busy() && connected_close_requested && connected && active_dev) {
     connected_close_requested = false;
     esp_hidh_dev_close(active_dev);
   }
@@ -811,7 +842,7 @@ void ble_hid_probe_loop()
       set_status(note);
     }
   }
-  if (classic_scan_requested && !classic_scanning && !connecting && !connected && !scan_active) {
+  if (classic_scan_requested && !classic_scanning && !hid_open_busy() && !connecting && !connected && !scan_active) {
     classic_scan_requested = false;
     // discoverAsync() reuses BluetoothSerial's own Classic GAP callback.
     classic_scanning = SerialBT.discoverAsync(classic_discovery_cb, 10 * SerialBT.INQ_TIME);
@@ -834,10 +865,10 @@ void ble_hid_probe_loop()
   // Try only when idle. Wrap-safe unsigned subtraction works across millis rollover.
   const char *auto_mac = saved_is_ble ? ble_saved_mac : classic_saved_mac;
   if (hidh_ready && classic_auto_enabled && !classic_auto_suspended && auto_mac[0] &&
-      !connecting && !connected && !connect_deferred && !classic_scanning &&
+      !hid_open_busy() && !connecting && !connected && !connect_deferred && !classic_scanning &&
       !classic_scan_requested && !scan_active &&
       (int32_t)(millis() - classic_auto_next_ms) >= 0) {
-    // Only one transport is attempted; no background scan or extra task.
+    // Only one transport is attempted; no background scan.
     bool accepted = saved_is_ble ? ble_hid_probe_connect(auto_mac, ble_saved_type)
                                  : ble_hid_probe_connect_classic(auto_mac);
     if (accepted) {
@@ -847,18 +878,38 @@ void ble_hid_probe_loop()
       auto_retry_failed();
     }
   }
-  if (connect_deferred && !scan_active) {
-    connect_deferred = false;
-    esp_hidh_dev_t *dev = esp_hidh_dev_open(target_addr, target_transport, target_type);
-    if (!dev) {
-      connecting=false;
-      auto_retry_failed();
-      diag_enqueue(target_transport == ESP_HID_TRANSPORT_BT ?
-                   "Classic HIDH OPEN returned NULL" :
-                   "BLE HIDH OPEN returned NULL; inspect GATTC diagnostics above");
+  // Consume completion on the SUB loop; no MUX or status writes by worker.
+  const int open_result = hid_open_state.load();
+  if (open_result == HID_OPEN_OK || open_result == HID_OPEN_FAILED) {
+    char timing[112];
+    snprintf(timing, sizeof(timing), "HID open returned %s after %lu ms",
+             open_result == HID_OPEN_OK ? "OK" : "NULL",
+             (unsigned long)(millis() - hid_open_started_ms));
+    diag_enqueue(timing);
+    if (open_result == HID_OPEN_FAILED) {
+      if (connecting) {
+        connecting = false;
+        auto_retry_failed();
+      }
+      connected_close_requested = false;
       set_status(target_transport == ESP_HID_TRANSPORT_BT ?
                  "Classic HID open request failed" :
                  "BLE HID open request failed (see diagnostics)");
+    }
+    hid_open_state.store(HID_OPEN_IDLE);
+  }
+  if (connect_deferred && !scan_active && !hid_open_busy()) {
+    connect_deferred = false;
+    hid_open_started_ms = millis();
+    diag_enqueue(target_transport == ESP_HID_TRANSPORT_BT ?
+                 "Classic HID open start (worker)" : "BLE HID open start (worker)");
+    hid_open_state.store(HID_OPEN_RUNNING);
+    // Allocate only during an attempt. Never fall back to a blocking open.
+    if (xTaskCreate(hid_open_worker, "hid_open", 4096, nullptr, 1, nullptr) != pdPASS) {
+      hid_open_state.store(HID_OPEN_IDLE);
+      connecting = false;
+      auto_retry_failed();
+      set_status("HID open worker allocation failed; retry backed off");
     }
   }
   BleDiagEvent diagnostic;

@@ -444,6 +444,9 @@ void init_logwindow() {
   strcpy(plogw->cluster2_cmd + 2, "set dx fil cty=ja and SpotterCty=ja");
 
   plogw->seqnr = 0;
+  plogw->serial_next = 1;
+  plogw->serial_rebuild_count = 0;
+  memset(plogw->serial_rebuild_band_count, 0, sizeof(plogw->serial_rebuild_band_count));
   for (int i=0;i<N_BAND;i++) {
     plogw->seqnr_band[i]=0;
   }

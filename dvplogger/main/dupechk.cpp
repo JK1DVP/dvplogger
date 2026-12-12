@@ -1986,13 +1986,18 @@ void entry_dupechk(struct radio *radio) {
 }
 
 // initialize score statistics
-void init_score() {
+void init_score(bool reset_serials) {
+  if (reset_serials) {
+    plogw->serial_next = 1;
+    plogw->serial_rebuild_count = 0;
+    memset(plogw->serial_rebuild_band_count, 0, sizeof(plogw->serial_rebuild_band_count));
+  }
   for (int i = 0; i < N_BAND; i++) {
     score.worked[0][i] = 0;
     score.worked[1][i] = 0;
     score.nmulti[i] = 0;
     score.ja0_bonus[i] = 0;
-    plogw->seqnr_band[i]=0;
+    if (reset_serials) plogw->seqnr_band[i]=0;
   }
 }
 

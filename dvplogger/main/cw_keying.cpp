@@ -1386,7 +1386,7 @@ void set_rttymemory_string_buf(char *s) {
   
   int stat = 0;  // 0 normal append 1 $ sequence
   int idx;
-  char tmp_buf[10];
+  char tmp_buf[12];
   idx = strlen(rtty_memory_string);
   if (idx >= 50) return;
   char c;
@@ -1405,12 +1405,12 @@ void set_rttymemory_string_buf(char *s) {
           set_rttymemory_string_buf(plogw->my_callsign + 2);
           break;
         case 'C':  // his callsign
-          set_rttymemory_string_buf(radio->callsign + 2);
+          set_rttymemory_string_buf(message_callsign(radio));
           break;
         case 'W':  // send my contest exchange (band-dependent token expansion)
           {
             char exch_buf[100];
-            expand_sent_exch(exch_buf, sizeof(exch_buf));
+            expand_message_sent_exch(exch_buf, sizeof(exch_buf), radio);
             set_rttymemory_string_buf(exch_buf);
           }
           break;
@@ -1424,7 +1424,7 @@ void set_rttymemory_string_buf(char *s) {
           set_rttymemory_string_buf(radio->sent_rst + 2);
           break;
       case 'S': // send SEQNR
-	sprintf(tmp_buf,"%d",plogw->seqnr);
+	snprintf(tmp_buf, sizeof(tmp_buf), "%03d", plogw->serial_next);
 	set_rttymemory_string_buf(tmp_buf); // without abbreviation
 	break;
 	  
@@ -1484,11 +1484,9 @@ void japanize_number(char *s1, const char *s2)
   *s1='\0';
 }
 
-char *expand_macro_string(char *p,size_t p_size, const char *s) { // expand macro string s to p
-  // p_size available buffer size from p  ( be careful to supply expand_macro_strin(p, p_overall_size - strlen(p), s)) 
-  struct radio *radio;
+char *expand_macro_string(char *p,size_t p_size, const char *s, bool message_recall, struct radio *radio) { // expand macro string s to p
   //  radio = so2r.radio_selected(); // this can be
-  radio = so2r.radio_msg_tx();
+  if (!radio) radio = so2r.radio_msg_tx();
   if (verbose&4) 	{
     console->print("expand_macro_string:");
     console->print(s);
@@ -1520,7 +1518,7 @@ char *expand_macro_string(char *p,size_t p_size, const char *s) { // expand macr
 	expansion=plogw->my_callsign + 2;
 	break;
       case 'C':  // his callsign
-	expansion=radio->callsign + 2;
+	expansion=message_recall ? message_callsign(radio) : radio->callsign + 2;
 	break;
       case 'U': // CQ in CW and CQcontest (_C) in Phone
 	if (radio->modetype==LOG_MODETYPE_CW ||radio->modetype==LOG_MODETYPE_DG) {
@@ -1552,7 +1550,8 @@ char *expand_macro_string(char *p,size_t p_size, const char *s) { // expand macr
 	}
 	break;
       case 'W':  // send his exchange
-	expand_sent_exch(tmp_buf, sizeof(tmp_buf));
+	if (message_recall) expand_message_sent_exch(tmp_buf, sizeof(tmp_buf), radio);
+	else expand_sent_exch(tmp_buf, sizeof(tmp_buf), radio);
 	if (radio->modetype==LOG_MODETYPE_CW ||radio->modetype==LOG_MODETYPE_DG) {
 	  expansion= cw_num_abbreviation(tmp_buf,plogw->sent_exch_abbreviation_level);
 	} else {
@@ -1580,11 +1579,13 @@ char *expand_macro_string(char *p,size_t p_size, const char *s) { // expand macr
 	}
 	break;
       case 'S': // send SEQNR
-	sprintf(tmp_buf,"%d",plogw->seqnr);
+	snprintf(tmp_buf, sizeof(tmp_buf), "%03d", plogw->serial_next);
 	expansion= cw_num_abbreviation(tmp_buf, 0);
 	break;
       case 'Q': // send sequential_number for the band
-	sprintf(tmp_buf,"%03d",plogw->seqnr_band[radio->bandid-1]+1);
+	snprintf(tmp_buf, sizeof(tmp_buf), "%03d",
+                 (radio->bandid >= 1 && radio->bandid <= N_BAND)
+                     ? plogw->seqnr_band[radio->bandid-1]+1 : 1);
 	expansion=cw_num_abbreviation(tmp_buf, 0);
 	break;
       case 'N':  // send my name
@@ -1634,8 +1635,8 @@ void append_cwbuf_string(const char *s) {
 #define EXP_BUF_SIZE 100
   char exp_buf[EXP_BUF_SIZE];exp_buf[0]='\0';
   char exp_buf1[EXP_BUF_SIZE];exp_buf1[0]='\0';
-  expand_macro_string(exp_buf,sizeof(exp_buf),s);
-  s1=expand_macro_string(exp_buf1,sizeof(exp_buf1),exp_buf);  // expand macro twice
+  expand_macro_string(exp_buf,sizeof(exp_buf),s, true);
+  s1=expand_macro_string(exp_buf1,sizeof(exp_buf1),exp_buf, true);  // expand macro twice
 
   struct radio *radio;
   radio=so2r.radio_tx();

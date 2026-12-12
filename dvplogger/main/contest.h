@@ -52,7 +52,7 @@ int previous_contest_dupe_mask();
 // Keep independent QSO/multiplier statistics for the active/previous contests.
 void contest_stats_capture_current();
 void contest_stats_capture_rebuilt_current();
-bool contest_stats_restore_current();
+bool contest_stats_restore_current(bool reset_serials = true);
 void contest_stats_record_secondary(uint8_t contest_id, int modetype, int bandid,
                                     int multi, bool is_dupe, const char *exchange = nullptr);
 void contest_stats_begin_rebuild();

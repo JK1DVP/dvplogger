@@ -2742,6 +2742,7 @@ void process_enter(int option) {
     }
     break;
   case 1: { // number entry
+    const bool editing_qso = radio->qsodata_loaded != 0;
     // A comma or slash means one physical QSO should be recorded for both the
     // active and previous contests.  Parse a copy: do not destroy the edit
     // buffer before both sides have been captured.
@@ -2772,7 +2773,7 @@ void process_enter(int option) {
     if (separator_char != 0) {
       have_previous_contest = previous_contest_info(&secondary_id, secondary_contest,
                                                      sizeof(secondary_contest));
-      dual_contest_qso = split_ok && have_previous_contest;
+      dual_contest_qso = !editing_qso && split_ok && have_previous_contest;
       plogw->ostream->printf(
           "DUAL EXCH: raw=<%s> sep=%c primary=<%s> secondary=<%s> "
           "split=%d previous=%d current=<%s> secondary_contest=<%s>\n",
@@ -2841,7 +2842,7 @@ void process_enter(int option) {
 
     // ESM is an operating aid, not contest scoring state.  Keep the normal
     // exchange/TU sequence active in OFFCONTEST as well.
-    if (plogw->f_esm==1) {
+    if (!editing_qso && plogw->f_esm==1) {
       if (radio->cq[radio->modetype] == LOG_SandP && option!=1) {
 	// ESM && S&P --> send exchange
 	if (!so2r.send_exch(radio)) return; // this need to be done for the previously focused radio
@@ -2925,7 +2926,11 @@ void process_enter(int option) {
 	entry_dupechk(so2r.radio_qso_process());
       }
 
-      plogw->seqnr_band[radio->bandid-1]++;
+      if (!editing_qso) {
+        if (radio->bandid >= 1 && radio->bandid <= N_BAND)
+          plogw->seqnr_band[radio->bandid-1]++;
+        plogw->serial_next++;
+      }
 
       if (verbose&4) 	{
 	if (!plogw->f_console_emu) plogw->ostream->println("dupechk entered");
@@ -2999,7 +3004,7 @@ void process_enter(int option) {
     // QSOs still complete the normal ESM/TU operating sequence, while the
     // contest dupe/multiplier/score and bandmap-worked state above remain
     // untouched.
-    if (option == 0 && ((plogw->f_esm==0) ||
+    if (!editing_qso && option == 0 && ((plogw->f_esm==0) ||
                        (plogw->f_esm==1 &&
                         (radio->cq[radio->modetype] == LOG_CQ)))) {
       so2r.send_tu();
@@ -3019,7 +3024,7 @@ void process_enter(int option) {
     if (verbose &4) {
       console->print("ptr_curr=");console->println(so2r.radio_selected()->ptr_curr);
     }
-    plogw->seqnr++;
+    if (!editing_qso) plogw->seqnr++;
 
     // check repeat func and start timer 
     if (so2r.sequence_mode() == SO2R::Repeat_Func || so2r.sequence_mode() == SO2R::SO2R_Repeat_Func) {

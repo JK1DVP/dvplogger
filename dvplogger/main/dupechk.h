@@ -103,7 +103,7 @@ void entry_makedupe_subcpu_data_for(const char *callsign, const char *recv_exch,
                                     unsigned char bandmode, uint8_t contest_id,
                                     uint8_t dupe_mask);
 void entry_dupechk(struct radio *radio) ;
-void init_score() ;
+void init_score(bool reset_serials = true);
 //void init_dupechk() ;
 
 void init_dupechk_maincpu();
